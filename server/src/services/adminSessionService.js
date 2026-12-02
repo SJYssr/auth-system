@@ -42,13 +42,13 @@ function parseDeviceName(ua) {
  * 创建新会话（登录时调用）
  * @returns {Promise<{token: string, session_id: number}>}
  */
-async function createSession(adminId, ip, userAgent) {
+async function createSession(adminId, ip, userAgent, conn = pool) {
   const token = generateSessionToken();
   const tokenHash = hashToken(token);
   const now = new Date();
   const idleExpires = new Date(now.getTime() + IDLE_TIMEOUT_MS);
   const absoluteExpires = new Date(now.getTime() + ABSOLUTE_TIMEOUT_MS);
-  const [result] = await pool.execute(
+  const [result] = await conn.execute(
     'INSERT INTO admin_sessions (admin_id, token_hash, device_name, ip, user_agent, idle_expires_at, absolute_expires_at) ' +
     'VALUES (?, ?, ?, ?, ?, ?, ?)',
     [adminId, tokenHash, parseDeviceName(userAgent), ip, userAgent, idleExpires, absoluteExpires]
@@ -133,14 +133,14 @@ async function revokeSession(sessionId, adminId) {
  * 撤销管理员所有活跃会话（退出全部设备）
  * @returns {Promise<number>} 撤销的会话数
  */
-async function revokeAllSessions(adminId, exceptSessionId = null) {
+async function revokeAllSessions(adminId, exceptSessionId = null, conn = pool) {
   const params = [adminId];
   let sql = "UPDATE admin_sessions SET revoked_at = NOW(), revoke_reason = 'revoke_all' WHERE admin_id = ? AND revoked_at IS NULL";
   if (exceptSessionId) {
     sql += ' AND id != ?';
     params.push(exceptSessionId);
   }
-  const [result] = await pool.execute(sql, params);
+  const [result] = await conn.execute(sql, params);
   return result.affectedRows;
 }
 
@@ -152,7 +152,7 @@ async function listSessions(adminId) {
     `SELECT id, device_name, ip, created_at, last_seen_at,
        idle_expires_at, absolute_expires_at
      FROM admin_sessions
-     WHERE admin_id = ? AND revoked_at IS NULL
+     WHERE admin_id = ? AND revoked_at IS NULL AND idle_expires_at > NOW() AND absolute_expires_at > NOW()
      ORDER BY last_seen_at DESC`,
     [adminId]
   );

@@ -20,6 +20,7 @@ const errorCodeService = require('../services/errorCodeService');
 const webhookService = require('../services/webhookService');
 const categoryService = require('../services/categoryService');
 const rbacService = require('../services/rbacService');
+const { requirePermission } = require('../middleware/rbac');
 const orderService = require('../services/orderService');
 const channelService = require('../services/channelService');
 const offlineAuthService = require('../services/offlineAuthService');
@@ -64,6 +65,12 @@ function isBusinessError(err) {
   return !!(err && !err.code && err.message);
 }
 
+// Listing cards and retrieving reusable card codes are separate privileges.
+function cardForReader(req, card) {
+  if (req.isSuperuser || req.permissions.has('card:export')) return card;
+  return { ...card, card: card.card_suffix ? `****${card.card_suffix}` : null };
+}
+
 /** ===== 修改自己的密码 ===== */
 router.put('/password', async (req, res) => {
   try {
@@ -85,9 +92,9 @@ router.put('/password', async (req, res) => {
 });
 
 /** ===== 管理员账户管理（仅超管） ===== */
-router.get('/admins', requireSuperuser, async (req, res) => {
+router.get('/admins', requirePermission('admin:view'), async (req, res) => {
   try {
-    const rows = await adminService.getList();
+    const rows = await adminService.getList(req.isSuperuser ? null : req.currentUser.id);
     res.json(success(rows));
   } catch (err) {
     console.error('管理员列表:', err.message);
@@ -111,7 +118,7 @@ router.post('/admins', requireSuperuser, async (req, res) => {
   } catch (err) {
     console.error('创建管理员:', err.message);
     if (err.code === 'ER_DUP_ENTRY') return res.json(error('用户名或邮箱已存在'));
-    const known = ['软件上限必须为 >= -1 的整数', '激活上限必须为 >= -1 的整数'];
+    const known = ['管理员类型无效', '软件上限必须为 >= -1 的整数', '激活上限必须为 >= -1 的整数'];
     res.json(error(known.includes(err.message) ? err.message : '创建管理员失败'));
   }
 });
@@ -128,7 +135,7 @@ router.put('/admins/:id/status', requireSuperuser, async (req, res) => {
     res.json(success(null, '更新成功'));
   } catch (err) {
     console.error('更新管理员状态:', err.message);
-    res.json(error(['状态不合法', '不能禁用自己的账号', '不能禁用最后一个超级管理员'].includes(err.message) ? err.message : '更新失败'));
+    res.json(error(['状态不合法', '不能禁用自己的账号', '不能禁用最后一个超级管理员', '操作账号已失效', '管理员不存在'].includes(err.message) ? err.message : '更新失败'));
   }
 });
 
@@ -143,7 +150,7 @@ router.delete('/admins/:id', requireSuperuser, async (req, res) => {
     res.json(success(null, '删除成功'));
   } catch (err) {
     console.error('删除管理员:', err.message);
-    const known = ['不能删除自己的账号', '不能删除最后一个超级管理员', '管理员不存在'];
+    const known = ['不能删除自己的账号', '不能删除最后一个超级管理员', '管理员不存在', '操作账号已失效'];
     res.json(error(known.includes(err.message) ? err.message : '删除管理员失败'));
   }
 });
@@ -240,10 +247,15 @@ router.post('/logout', async (req, res) => {
 });
 
 /** ===== 仪表盘 ===== */
-router.get('/dashboard', async (req, res) => {
+router.get('/dashboard', requirePermission('dashboard:view'), async (req, res) => {
   try {
     // 非超管只统计自己归属的数据，超管看全平台
     const stats = await dashboardService.getStats(req.currentUser.id, req.isSuperuser);
+    if (!req.isSuperuser) {
+      stats.recent_cards = req.permissions.has('card:view')
+        ? stats.recent_cards.map(card => cardForReader(req, card)) : [];
+      if (!req.permissions.has('log:view')) stats.recent_logs = [];
+    }
     res.json(success(stats));
   } catch (err) {
     console.error('仪表盘:', err.message);
@@ -252,7 +264,7 @@ router.get('/dashboard', async (req, res) => {
 });
 
 /** ===== 应用管理 ===== */
-router.get('/apps', async (req, res) => {
+router.get('/apps', requirePermission('app:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = {};
@@ -269,7 +281,7 @@ router.get('/apps', async (req, res) => {
   }
 });
 
-router.get('/apps/:id', async (req, res) => {
+router.get('/apps/:id', requirePermission('app:view'), async (req, res) => {
   try {
     const app = await appService.getById(req.params.id);
     if (!app) return res.json(error('应用不存在'));
@@ -281,7 +293,7 @@ router.get('/apps/:id', async (req, res) => {
   }
 });
 
-router.post('/apps', async (req, res) => {
+router.post('/apps', requirePermission('app:create'), async (req, res) => {
   let created;
   try {
     // 产品分类校验（可空 = 未分类）
@@ -319,7 +331,7 @@ router.post('/apps', async (req, res) => {
   }
 });
 
-router.put('/apps/:id', async (req, res) => {
+router.put('/apps/:id', requirePermission('app:update'), async (req, res) => {
   try {
     const app = await appService.getById(req.params.id);
     if (!app) return res.json(error('应用不存在'));
@@ -343,7 +355,7 @@ router.put('/apps/:id', async (req, res) => {
 });
 
 /** ===== 应用文档（intro/deploy，归属校验同应用） ===== */
-router.get('/apps/:id/docs', async (req, res) => {
+router.get('/apps/:id/docs', requirePermission('app:view'), async (req, res) => {
   try {
     const app = await appService.getById(req.params.id);
     if (!app) return res.json(error('应用不存在'));
@@ -356,7 +368,7 @@ router.get('/apps/:id/docs', async (req, res) => {
   }
 });
 
-router.put('/apps/:id/docs', async (req, res) => {
+router.put('/apps/:id/docs', requirePermission('app:update'), async (req, res) => {
   try {
     const app = await appService.getById(req.params.id);
     if (!app) return res.json(error('应用不存在'));
@@ -381,7 +393,7 @@ router.put('/apps/:id/docs', async (req, res) => {
   }
 });
 
-router.delete('/apps/:id', async (req, res) => {
+router.delete('/apps/:id', requirePermission('app:delete'), async (req, res) => {
   try {
     const app = await appService.getById(req.params.id);
     if (!app) return res.json(error('应用不存在'));
@@ -402,7 +414,7 @@ router.delete('/apps/:id', async (req, res) => {
 });
 
 /** ===== 卡密管理 ===== */
-router.get('/cards', async (req, res) => {
+router.get('/cards', requirePermission('card:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = {};
@@ -421,19 +433,19 @@ router.get('/cards', async (req, res) => {
     // 非超管只看到自己生成/归属的卡密
     if (!req.isSuperuser) filters.owner_id = req.currentUser.id;
     const result = await cardService.getList(filters, page, pageSize);
-    res.json(paginated(result.rows, result.pagination));
+    res.json(paginated(result.rows.map(card => cardForReader(req, card)), result.pagination));
   } catch (err) {
     console.error('卡密列表:', err.message);
     res.json(error('获取卡密列表失败'));
   }
 });
 
-router.get('/cards/:id', async (req, res) => {
+router.get('/cards/:id', requirePermission('card:view'), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
     if (!ensureOwner(res, req.currentUser, card.owner_id, '卡密')) return;
-    res.json(success(card));
+    res.json(success(cardForReader(req, card)));
   } catch (err) {
     console.error('获取卡密:', err.message);
     res.json(error('获取卡密失败'));
@@ -441,7 +453,7 @@ router.get('/cards/:id', async (req, res) => {
 });
 
 // 续费已激活卡密（request_id 必须由客户端生成并在重试时复用）
-router.post('/cards/:id/renew', async (req, res) => {
+router.post('/cards/:id/renew', requirePermission('card:update'), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
@@ -462,7 +474,7 @@ router.post('/cards/:id/renew', async (req, res) => {
 });
 
 // 批量生成卡密
-router.post('/cards/batch', async (req, res) => {
+router.post('/cards/batch', requirePermission('card:create'), async (req, res) => {
   try {
     const { app_id, count, card_type, price, points, card_remark, card_prefix } = req.body;
     if (!app_id) return res.json(error('请选择应用'));
@@ -492,7 +504,7 @@ router.post('/cards/batch', async (req, res) => {
   }
 });
 
-router.post('/cards', async (req, res) => {
+router.post('/cards', requirePermission('card:create'), async (req, res) => {
   try {
     // 单张生成（返回结构与批量一致：{ count, cards:[{card}] }）
     const { app_id, card_type, price, points, card_prefix } = req.body;
@@ -516,7 +528,15 @@ router.post('/cards', async (req, res) => {
   }
 });
 
-router.put('/cards/:id', async (req, res) => {
+router.put('/cards/:id', requirePermission(req => {
+  const permissions = new Set();
+  for (const field of Object.keys(req.body || {})) {
+    if (field === 'status') permissions.add('card:disable');
+    else if (field === 'mac') permissions.add('card:unbind');
+    else if (field !== 'id') permissions.add('card:update');
+  }
+  return permissions.size ? [...permissions] : ['card:update'];
+}), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
@@ -525,8 +545,7 @@ router.put('/cards/:id', async (req, res) => {
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'update', module: 'cards', target_type: 'card', target_id: card.id,
-      target_name: card.card_masked || card.card, description: `更新卡密（字段: ${Object.keys(req.body || {}).join(', ') || '-'}）`,
-      ip_address: req.ip, request_data: JSON.stringify(req.body || {})
+      target_name: card.card_masked, description: '更新卡密', ip_address: req.ip
     });
     res.json(success(null, '更新成功'));
   } catch (err) {
@@ -536,7 +555,7 @@ router.put('/cards/:id', async (req, res) => {
   }
 });
 
-router.delete('/cards/:id', async (req, res) => {
+router.delete('/cards/:id', requirePermission('card:delete'), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
@@ -545,7 +564,7 @@ router.delete('/cards/:id', async (req, res) => {
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'delete', module: 'cards', target_type: 'card', target_id: card.id,
-      target_name: card.card_masked || card.card, description: `删除卡密（${card.is_activated ? '已激活' : '未激活'}）`,
+      target_name: card.card_masked, description: `删除卡密（${card.is_activated ? '已激活' : '未激活'}）`,
       ip_address: req.ip
     });
     res.json(success(null, '删除成功'));
@@ -556,7 +575,7 @@ router.delete('/cards/:id', async (req, res) => {
 });
 
 /** ===== 在线会话管理（owner 隔离：非超管只能查看/踢自己名下卡密的会话） ===== */
-router.get('/sessions', async (req, res) => {
+router.get('/sessions', requirePermission('card:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = {};
@@ -564,14 +583,14 @@ router.get('/sessions', async (req, res) => {
     if (req.query.app_id) filters.app_id = parseInt(req.query.app_id);
     if (!req.isSuperuser) filters.owner_id = req.currentUser.id;
     const result = await cardService.listSessions(filters, page, pageSize);
-    res.json(paginated(result.rows, result.pagination));
+    res.json(paginated(result.rows.map(card => cardForReader(req, card)), result.pagination));
   } catch (err) {
     console.error('在线会话列表:', err.message);
     res.json(error('获取在线会话失败'));
   }
 });
 
-router.delete('/sessions/:id', async (req, res) => {
+router.delete('/sessions/:id', requirePermission('session:manage'), async (req, res) => {
   try {
     const operator = { is_superuser: req.isSuperuser, id: req.currentUser.id };
     const result = await cardService.kickSession(parseInt(req.params.id), operator);
@@ -582,7 +601,7 @@ router.delete('/sessions/:id', async (req, res) => {
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'kick_session', module: 'cards', target_type: 'card', target_id: parseInt(req.params.id),
-      target_name: result.card, description: `踢下线卡密「${result.card}」的在线会话`, ip_address: req.ip
+      description: '踢下线卡密的在线会话', ip_address: req.ip
     });
     res.json(success(null, '已踢下线'));
   } catch (err) {
@@ -592,7 +611,7 @@ router.delete('/sessions/:id', async (req, res) => {
 });
 
 /** ===== Webhook 事件推送（owner 隔离：非超管只管理自己应用的 webhook） ===== */
-router.get('/webhooks', async (req, res) => {
+router.get('/webhooks', requirePermission('webhook:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = {};
@@ -606,7 +625,7 @@ router.get('/webhooks', async (req, res) => {
   }
 });
 
-router.post('/webhooks', async (req, res) => {
+router.post('/webhooks', requirePermission('webhook:manage'), async (req, res) => {
   try {
     const { app_id, url, secret, events, status } = req.body;
     // 非超管只能为自己的应用创建 webhook
@@ -626,7 +645,7 @@ router.post('/webhooks', async (req, res) => {
   }
 });
 
-router.put('/webhooks/:id', async (req, res) => {
+router.put('/webhooks/:id', requirePermission('webhook:manage'), async (req, res) => {
   try {
     const operator = { is_superuser: req.isSuperuser, id: req.currentUser.id };
     await webhookService.update(parseInt(req.params.id), req.body, operator);
@@ -643,7 +662,7 @@ router.put('/webhooks/:id', async (req, res) => {
   }
 });
 
-router.delete('/webhooks/:id', async (req, res) => {
+router.delete('/webhooks/:id', requirePermission('webhook:manage'), async (req, res) => {
   try {
     const operator = { is_superuser: req.isSuperuser, id: req.currentUser.id };
     const ok = await webhookService.remove(parseInt(req.params.id), operator);
@@ -661,7 +680,7 @@ router.delete('/webhooks/:id', async (req, res) => {
 });
 
 /** 发送测试事件（ping）验证 URL 可达性与验签 */
-router.post('/webhooks/:id/test', async (req, res) => {
+router.post('/webhooks/:id/test', requirePermission('webhook:manage'), async (req, res) => {
   try {
     const operator = { is_superuser: req.isSuperuser, id: req.currentUser.id };
     await webhookService.sendTest(parseInt(req.params.id), operator);
@@ -674,7 +693,7 @@ router.post('/webhooks/:id/test', async (req, res) => {
 });
 
 /** ===== Webhook 投递记录（owner 隔离）：含自动重试队列状态 ===== */
-router.get('/webhooks/:id/deliveries', async (req, res) => {
+router.get('/webhooks/:id/deliveries', requirePermission('webhook:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const operator = { is_superuser: req.isSuperuser, id: req.currentUser.id };
@@ -687,7 +706,7 @@ router.get('/webhooks/:id/deliveries', async (req, res) => {
 });
 
 /** 手动重试一条失败的投递（重置为待投递，重试 worker 下个扫描周期发出） */
-router.post('/webhooks/:id/deliveries/:deliveryId/retry', async (req, res) => {
+router.post('/webhooks/:id/deliveries/:deliveryId/retry', requirePermission('webhook:manage'), async (req, res) => {
   try {
     const operator = { is_superuser: req.isSuperuser, id: req.currentUser.id };
     await webhookService.retryDelivery(parseInt(req.params.id), parseInt(req.params.deliveryId), operator);
@@ -699,7 +718,7 @@ router.post('/webhooks/:id/deliveries/:deliveryId/retry', async (req, res) => {
     res.json(success(null, '已加入重试队列'));
   } catch (err) {
     console.error('webhook重试:', err.message);
-    const known = ['webhook不存在', '无权操作该webhook', '投递记录不存在或已成功'];
+    const known = ['webhook不存在', '无权操作该webhook', '投递记录不存在或不可重试'];
     res.json(error(known.includes(err.message) ? err.message : '重试失败'));
   }
 });
@@ -762,7 +781,7 @@ router.delete('/categories/:id', requireSuperuser, async (req, res) => {
 });
 
 /** ===== 版本管理 ===== */
-router.get('/versions', async (req, res) => {
+router.get('/versions', requirePermission('app:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const appId = parseInt(req.query.app_id);
@@ -777,7 +796,7 @@ router.get('/versions', async (req, res) => {
   }
 });
 
-router.post('/versions', async (req, res) => {
+router.post('/versions', requirePermission('version:manage'), async (req, res) => {
   try {
     if (!req.body.app_id || !req.body.version) return res.json(error('请指定应用和版本号'));
     const app = await getOwnApp(req, res, req.body.app_id);
@@ -799,7 +818,7 @@ router.post('/versions', async (req, res) => {
   }
 });
 
-router.put('/versions/:id', async (req, res) => {
+router.put('/versions/:id', requirePermission('version:manage'), async (req, res) => {
   try {
     const row = await versionService.getById(req.params.id);
     if (!row) return res.json(error('版本不存在'));
@@ -819,7 +838,7 @@ router.put('/versions/:id', async (req, res) => {
   }
 });
 
-router.delete('/versions/:id', async (req, res) => {
+router.delete('/versions/:id', requirePermission('version:manage'), async (req, res) => {
   try {
     const row = await versionService.getById(req.params.id);
     if (!row) return res.json(error('版本不存在'));
@@ -892,8 +911,8 @@ router.put('/datas', requireSuperuser, async (req, res) => {
   }
 });
 
-/** ===== 操作日志（仅超管） ===== */
-router.get('/logs', requireSuperuser, async (req, res) => {
+/** 普通管理员只查看自己的审计记录。 */
+router.get('/logs', requirePermission('log:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = {};
@@ -907,6 +926,7 @@ router.get('/logs', requireSuperuser, async (req, res) => {
     }
     if (req.query.start_date) filters.start_date = req.query.start_date;
     if (req.query.end_date) filters.end_date = req.query.end_date;
+    if (!req.isSuperuser) filters.user_id = req.currentUser.id;
     const result = await logService.getList(filters, page, pageSize);
     res.json(paginated(result.rows, result.pagination));
   } catch (err) {
@@ -1034,7 +1054,7 @@ router.get('/sessions/me', async (req, res) => {
 });
 
 /** 踢下线指定会话 */
-router.delete('/sessions/:id', async (req, res) => {
+router.delete('/sessions/me/:id(\\d+)', async (req, res) => {
   try {
     const ok = await adminSessionService.revokeSession(
       parseInt(req.params.id),
@@ -1054,7 +1074,7 @@ router.delete('/sessions/:id', async (req, res) => {
 });
 
 /** 退出全部设备（保留当前会话） */
-router.delete('/sessions/all', async (req, res) => {
+router.delete('/sessions/me/all', async (req, res) => {
   try {
     const count = await adminSessionService.revokeAllSessions(
       req.currentUser.id,
@@ -1075,7 +1095,7 @@ router.delete('/sessions/all', async (req, res) => {
 /** ===== License 授权方案管理 ===== */
 
 // 授权方案列表
-router.get('/license-plans', async (req, res) => {
+router.get('/license-plans', requirePermission('license:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const appId = Number(req.query.app_id);
@@ -1092,7 +1112,7 @@ router.get('/license-plans', async (req, res) => {
 });
 
 // 创建授权方案
-router.post('/license-plans', async (req, res) => {
+router.post('/license-plans', requirePermission('license:manage'), async (req, res) => {
   try {
     const { app_id, name, duration_type, duration_value, device_limit, concurrent_limit, offline_days, features, renewable, transfer_limit, status, sort_order } = req.body;
     if (!app_id || !name) return res.json(error('应用ID和方案名必填'));
@@ -1112,7 +1132,7 @@ router.post('/license-plans', async (req, res) => {
 });
 
 // 更新授权方案
-router.put('/license-plans/:id', async (req, res) => {
+router.put('/license-plans/:id', requirePermission('license:manage'), async (req, res) => {
   try {
     const plan = await licensePlanService.getById(parseInt(req.params.id));
     if (!plan) return res.json(error('授权方案不存在'));
@@ -1132,7 +1152,7 @@ router.put('/license-plans/:id', async (req, res) => {
 });
 
 // 删除授权方案
-router.delete('/license-plans/:id', async (req, res) => {
+router.delete('/license-plans/:id', requirePermission('license:manage'), async (req, res) => {
   try {
     const plan = await licensePlanService.getById(parseInt(req.params.id));
     if (!plan) return res.json(error('授权方案不存在'));
@@ -1154,7 +1174,7 @@ router.delete('/license-plans/:id', async (req, res) => {
 /** ===== 设备绑定管理 ===== */
 
 // 卡密详情页：获取设备绑定历史
-router.get('/cards/:id/device-history', async (req, res) => {
+router.get('/cards/:id/device-history', requirePermission('card:view'), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
@@ -1181,7 +1201,7 @@ const deviceChangeMessages = {
 };
 
 // 解绑后旧会话立即失效，下次成功登录重新绑定设备。
-router.post('/cards/:id/unbind', async (req, res) => {
+router.post('/cards/:id/unbind', requirePermission('card:unbind'), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
@@ -1196,7 +1216,7 @@ router.post('/cards/:id/unbind', async (req, res) => {
 });
 
 // 换绑设备
-router.post('/cards/:id/rebind', async (req, res) => {
+router.post('/cards/:id/rebind', requirePermission('card:unbind'), async (req, res) => {
   try {
     const card = await cardService.getById(req.params.id);
     if (!card) return res.json(error('卡密不存在'));
@@ -1222,7 +1242,7 @@ router.post('/cards/:id/rebind', async (req, res) => {
 });
 
 // 封禁/解封卡密
-router.put('/cards/:id/ban', async (req, res) => {
+router.put('/cards/:id/ban', requirePermission('card:ban'), async (req, res) => {
   try {
     const { banned, reason } = req.body;
     const card = await cardService.getById(req.params.id);
@@ -1243,7 +1263,7 @@ router.put('/cards/:id/ban', async (req, res) => {
 });
 
 // License 设备绑定列表
-router.get('/licenses/:id/bindings', async (req, res) => {
+router.get('/licenses/:id/bindings', requirePermission('license:view'), async (req, res) => {
   try {
     const [licenses] = await pool.execute('SELECT app_id FROM licenses WHERE id = ?', [req.params.id]);
     if (!licenses.length) return res.json(error('授权不存在'));
@@ -1296,7 +1316,11 @@ router.get('/rbac/roles/:id/permissions', requireSuperuser, async (req, res) => 
 // 设置角色权限（全量替换）
 router.put('/rbac/roles/:id/permissions', requireSuperuser, async (req, res) => {
   try {
-    await rbacService.setRolePermissions(parseInt(req.params.id), req.body.permission_ids || []);
+    const ids = req.body?.permission_ids;
+    if (!Array.isArray(ids) || !ids.every(id => Number.isSafeInteger(id) && id > 0)) {
+      return res.status(400).json(error('请提供有效的 ID 数组'));
+    }
+    await rbacService.setRolePermissions(parseInt(req.params.id), ids);
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'update', module: 'rbac', target_type: 'role', target_id: parseInt(req.params.id),
@@ -1323,7 +1347,11 @@ router.get('/rbac/admins/:id/roles', requireSuperuser, async (req, res) => {
 // 设置管理员角色（全量替换）
 router.put('/rbac/admins/:id/roles', requireSuperuser, async (req, res) => {
   try {
-    await rbacService.setAdminRoles(parseInt(req.params.id), req.body.role_ids || []);
+    const ids = req.body?.role_ids;
+    if (!Array.isArray(ids) || !ids.every(id => Number.isSafeInteger(id) && id > 0)) {
+      return res.status(400).json(error('请提供有效的 ID 数组'));
+    }
+    await rbacService.setAdminRoles(parseInt(req.params.id), ids);
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'update_roles', module: 'rbac', target_type: 'admin', target_id: parseInt(req.params.id),
@@ -1339,7 +1367,7 @@ router.put('/rbac/admins/:id/roles', requireSuperuser, async (req, res) => {
 /** ===== 订单/产品管理 ===== */
 
 // 产品列表
-router.get('/products', async (req, res) => {
+router.get('/products', requirePermission('license:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = { app_id: req.query.app_id ? Number(req.query.app_id) : null };
@@ -1356,7 +1384,7 @@ router.get('/products', async (req, res) => {
 });
 
 // 订单列表
-router.get('/orders', async (req, res) => {
+router.get('/orders', requirePermission('order:view'), async (req, res) => {
   try {
     const { page, pageSize } = parsePagination(req.query);
     const filters = {};
@@ -1372,7 +1400,7 @@ router.get('/orders', async (req, res) => {
 });
 
 // 订单详情
-router.get('/orders/:id', async (req, res) => {
+router.get('/orders/:id', requirePermission('order:view'), async (req, res) => {
   try {
     const order = await orderService.getById(parseInt(req.params.id));
     if (!order) return res.json(error('订单不存在'));
@@ -1385,7 +1413,7 @@ router.get('/orders/:id', async (req, res) => {
 });
 
 // 手动确认支付并自动发卡
-router.post('/orders/:id/fulfill', async (req, res) => {
+router.post('/orders/:id/fulfill', requirePermission('order:fulfill'), async (req, res) => {
   try {
     const { pay_method, transaction_id } = req.body;
     const [orders] = await pool.execute('SELECT app_id FROM orders WHERE id = ?', [req.params.id]);

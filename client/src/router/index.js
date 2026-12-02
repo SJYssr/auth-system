@@ -50,39 +50,39 @@ const routes = [
         path: 'dashboard',
         name: 'Dashboard',
         component: () => import('@/admin/super/Dashboard.vue'),
-        meta: { keepAlive: true, title: '管理面板' }
+        meta: { keepAlive: true, title: '管理面板', permission: 'dashboard:view' }
       },
       {
         path: 'apps',
         name: 'Apps',
         component: () => import('@/admin/super/Apps.vue'),
-        meta: { keepAlive: true, title: '应用管理' }
+        meta: { keepAlive: true, title: '应用管理', permission: 'app:view' }
       },
       {
         path: 'cards',
         name: 'Cards',
         component: () => import('@/admin/super/Cards.vue'),
-        meta: { title: '卡密管理' }
+        meta: { title: '卡密管理', permission: 'card:view' }
       },
       {
         // 在线会话：所有管理员可见，非超管只看自己名下卡密的会话（后端 owner 隔离）
         path: 'sessions',
         name: 'Sessions',
         component: () => import('@/admin/super/Sessions.vue'),
-        meta: { title: '在线会话' }
+        meta: { title: '在线会话', permission: 'card:view' }
       },
       {
         // Webhook 事件推送：所有管理员可管理自己应用的 webhook（后端 owner 隔离）
         path: 'webhooks',
         name: 'Webhooks',
         component: () => import('@/admin/super/Webhooks.vue'),
-        meta: { title: 'Webhook 推送' }
+        meta: { title: 'Webhook 推送', permission: 'webhook:view' }
       },
       {
         path: 'versions',
         name: 'Versions',
         component: () => import('@/admin/super/Versions.vue'),
-        meta: { title: '版本管理' }
+        meta: { title: '版本管理', permission: 'app:view' }
       },
       {
         path: 'datas',
@@ -94,14 +94,14 @@ const routes = [
         path: 'admin-logs',
         name: 'AdminLogs',
         component: () => import('@/admin/super/AdminLogs.vue'),
-        meta: { keepAlive: true, title: '操作日志', superuserOnly: true }
+        meta: { keepAlive: true, title: '操作日志', permission: 'log:view' }
       },
       {
         // 管理员账户管理：仅超管（页面+后端双重 requireSuperuser）
         path: 'admins',
         name: 'Admins',
         component: () => import('@/admin/super/Admins.vue'),
-        meta: { keepAlive: true, title: '管理员管理', superuserOnly: true }
+        meta: { keepAlive: true, title: '管理员管理', permission: 'admin:view' }
       },
       {
         // API文档/错误码：所有管理员可查看，编辑按钮仅超管可见（后端 requireSuperuser 强制）
@@ -148,9 +148,11 @@ router.beforeEach(async (to, from, next) => {
   const isLoggedIn = initializeInfo.value.login_status?.is_logged_in
   const isSuperuser = !!initializeInfo.value.login_status?.user?.is_superuser
 
+  const home = appStore.can('dashboard:view') ? '/admin/dashboard' : '/admin/apis'
+
   // 已登录用户访问登录页 → 直接进后台
   if (isLoggedIn && to.path === '/') {
-    return next('/admin/dashboard')
+    return next(home)
   }
 
   // 未登录用户访问需要认证的页面 → 回到登录页
@@ -160,13 +162,13 @@ router.beforeEach(async (to, from, next) => {
   }
 
   // 超管专属页面：非超管访问时回仪表盘（后端同样有 requireSuperuser 兜底）
-  if (to.matched.some(r => r.meta.superuserOnly) && !isSuperuser) {
+  if ((to.meta.superuserOnly && !isSuperuser) || (to.meta.permission && !appStore.can(to.meta.permission))) {
     ElMessage.warning('无权限访问该页面')
-    return next('/admin/dashboard')
+    return next(home)
   }
 
   if (to.path === '/admin' || to.path === '/admin/') {
-    return next('/admin/dashboard')
+    return next(home)
   }
 
   if (to.matched.length === 0) {

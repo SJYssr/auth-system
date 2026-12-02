@@ -80,9 +80,12 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
     const adminIds = [], tokens = [], appIds = [], softids = [], plans = [], products = [], orderIds = [];
     const suffix = crypto.randomBytes(5).toString('hex');
     for (let i = 0; i < 2; i++) {
-      const [a] = await pool.execute('INSERT INTO admins (username, email, password) VALUES (?, ?, ?)', [`commercial_${suffix}_${i}`, `commercial_${suffix}_${i}@example.test`, 'not-a-login-password']);
-      adminIds.push(a.insertId);
-      tokens.push((await sessions.createSession(a.insertId, '127.0.0.1', 'commercial-acceptance')).token);
+      const admin = await require('../server/src/services/adminService').create({
+        username: `commercial_${suffix}_${i}`, email: `commercial_${suffix}_${i}@example.test`,
+        password: crypto.randomBytes(24).toString('hex'), is_superuser: '0', max_apps: -1, max_card_activations: -1
+      });
+      adminIds.push(admin.id);
+      tokens.push((await sessions.createSession(admin.id, '127.0.0.1', 'commercial-acceptance')).token);
       const r = await http('/api/admin/apps', tokens[i], 'POST', { app_name: `commercial_${suffix}_${i}` });
       assert.equal(r.success, true);
       appIds.push(r.data.id); softids.push(r.data.softid);
@@ -120,8 +123,14 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
 
     const fulfilled = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', {});
     check('owner fulfills purchased plan', () => { assert.equal(fulfilled.success, true); assert.equal(fulfilled.data.cards.length, 1); });
-    const [[card]] = await pool.execute('SELECT * FROM cards WHERE app_id = ?', [appIds[0]]);
-    check('delivered card retains owner, plan duration and order relation', () => { assert.equal(card.owner_id, adminIds[0]); assert.equal(card.points, 30); assert.equal(card.card_type, '天卡'); });
+    const [[card]] = await pool.execute('SELECT c.* FROM order_cards oc JOIN cards c ON c.id = oc.card_id WHERE oc.order_id = ? AND c.app_id = ?', [orderIds[0], appIds[0]]);
+    check('delivered card retains owner, plan duration and order relation', () => {
+      assert.equal(card.owner_id, adminIds[0]);
+      assert.equal(card.points, 30);
+      assert.equal(card.card_type, '天卡');
+      assert.equal(card.card, null);
+      assert.equal(card.card_hash, cardCrypto.hashCard(fulfilled.data.cards[0]));
+    });
     r = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', {});
     check('duplicate fulfillment cannot issue more cards', () => assert.equal(r.success, false));
     const [nextOrder] = await pool.execute('INSERT INTO orders (order_no, product_id, app_id, plan_id, quantity, amount) VALUES (?, ?, ?, ?, 1, 10)', [`order_${suffix}_next`, products[0], appIds[0], plans[0]]);
@@ -332,6 +341,57 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
     const [[removed]] = await pool.execute('SELECT (SELECT COUNT(*) FROM licenses WHERE card_id = ?) AS licenses, (SELECT COUNT(*) FROM license_device_bindings WHERE license_id = ?) AS bindings', [card.id, license.id]);
     r = await http('/login', null, 'POST', loginBody);
     check('card deletion removes live license and bindings and rejects login', () => { assert.equal(removed.licenses, 0); assert.equal(removed.bindings, 0); assert.equal(r.errcode, '-1004'); });
+    const manager = await require('../server/src/services/adminService').create({
+      username: `rbac_${suffix}`, email: `rbac_${suffix}@example.test`,
+      password: crypto.randomBytes(24).toString('hex'), is_superuser: true
+    });
+    const managerToken = (await sessions.createSession(manager.id, '127.0.0.1', 'rbac-acceptance')).token;
+    const roles = await http('/api/admin/rbac/roles', managerToken);
+    const auditor = roles.data.find(role => role.name === 'auditor');
+    const assignment = `/api/admin/rbac/admins/${adminIds[0]}/roles`;
+    const issued = await http('/api/admin/cards/batch', tokens[0], 'POST', { app_id: appIds[0], count: 1 });
+    const fullCode = issued.data.cards[0].card;
+    assert.equal((await http(assignment, managerToken, 'PUT', { role_ids: [auditor.id] })).success, true);
+    assert.equal((await http(assignment, managerToken, 'PUT', {})).status, 400);
+    let response = await http('/api/admin/apps/' + appIds[0], tokens[0]);
+    check('auditor can read an owned application', () => assert.equal(response.success, true));
+    response = await http('/api/admin/apps/' + appIds[0], tokens[0], 'DELETE');
+    check('auditor cannot delete an owned application', () => assert.equal(response.status, 403));
+    response = await http('/api/admin/cards/batch', tokens[0], 'POST', { app_id: appIds[0], count: 1 });
+    check('auditor cannot issue cards', () => assert.equal(response.status, 403));
+    response = await http('/api/admin/logs', tokens[0]);
+    check('auditor reads only own audit records', () => {
+      assert.equal(response.success, true);
+      assert.ok(response.data.length > 0);
+      assert.ok(response.data.every(row => row.user_id === adminIds[0]));
+    });
+    if (process.env.E2E_COMMERCIAL_UI === '1') {
+      const { chromium } = require('playwright');
+      const browser = await chromium.launch();
+      try {
+        const page = await browser.newPage();
+        await page.addInitScript(token => localStorage.setItem('token', token), tokens[0]);
+        await page.goto(`${base}/#/admin/apps`);
+        await page.locator('.el-table__body tr').filter({ hasText: `commercial_${suffix}_0` }).first().waitFor();
+        const writes = page.getByRole('button', { name: /新增应用|删除|编辑/ });
+        const writeButtons = await writes.count();
+        check('browser hides application writes for auditor', () => assert.equal(writeButtons, 0));
+      } finally {
+        await browser.close();
+      }
+    }
+    response = await http('/api/admin/cards?app_id=' + appIds[0], tokens[0]);
+    check('auditor card list contains masked values only', () => {
+      assert.ok(response.data.some(row => row.card === '****' + fullCode.slice(-4)));
+      assert.ok(!JSON.stringify(response.data).includes(fullCode));
+    });
+    response = await http('/api/admin/admins', tokens[0]);
+    check('auditor reads only own administrator record', () => assert.deepEqual(response.data.map(row => row.id), [adminIds[0]]));
+    assert.equal((await http(assignment, managerToken, 'PUT', { role_ids: [] })).success, true);
+    response = await http('/api/admin/apps', tokens[0]);
+    check('clearing all roles takes effect on existing sessions', () => assert.equal(response.status, 403));
+    await require('./test-session-security')(http, pool, check);
+    await require('./test-metrics')(http, pool, check, { appId: appIds[0], adminId: adminIds[0], softid: softids[0] });
     console.log(`Commercial acceptance: ${checks} checks passed`);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));

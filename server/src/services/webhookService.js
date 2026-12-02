@@ -9,6 +9,7 @@ const http = require('http');
 const https = require('https');
 const pool = require('../config/db');
 const { validateUrl, validateForDelivery } = require('../utils/webhookUrlValidator');
+const { recordWebhookStatus } = require('../utils/observability');
 
 const EVENTS = ['card.activated', 'card.disabled', 'card.enabled', 'card.deleted'];
 const TIMEOUT_MS = 3000;
@@ -155,21 +156,24 @@ async function attemptDelivery(deliveryId, hook, body, event) {
   const [rows] = await pool.execute('SELECT attempts FROM webhook_deliveries WHERE id = ?', [deliveryId]);
   const attempts = Number(rows[0]?.attempts || 0) + 1;
   if (result.ok) {
-    await pool.execute(
+    const [updated] = await pool.execute(
       "UPDATE webhook_deliveries SET status = 'success', attempts = ?, last_status_code = ?, " +
-      'delivered_at = NOW(), next_retry_at = NULL, last_error = NULL WHERE id = ?',
+      "delivered_at = NOW(), next_retry_at = NULL, last_error = NULL WHERE id = ? AND status = 'pending'",
       [attempts, result.statusCode ?? null, deliveryId]
     );
+    if (updated.affectedRows === 1) recordWebhookStatus('success');
     return result;
   }
   const exhausted = attempts >= MAX_ATTEMPTS;
   const errorMsg = String(result.error || `HTTP ${result.statusCode ?? '无响应'}`).slice(0, 500);
-  await pool.execute(
-    "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_status_code = ?, last_error = ?, next_retry_at = ? WHERE id = ?",
+  const [updated] = await pool.execute(
+    "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_status_code = ?, last_error = ?, next_retry_at = ? " +
+    "WHERE id = ? AND status = 'pending' AND attempts = ?",
     [exhausted ? 'failed' : 'pending', attempts, result.statusCode ?? null, errorMsg,
-     exhausted ? null : new Date(Date.now() + retryDelaySeconds(attempts) * 1000), deliveryId]
+     exhausted ? null : new Date(Date.now() + retryDelaySeconds(attempts) * 1000), deliveryId, attempts - 1]
   );
-  if (exhausted) {
+  if (exhausted && updated.affectedRows === 1) {
+    recordWebhookStatus('failed');
     console.error(`webhook 投递重试耗尽: delivery=${deliveryId} event=${event} hook=${hook.id} 最后错误: ${errorMsg}`);
   }
   return result;
@@ -182,6 +186,7 @@ async function queueDelivery(hook, event, data) {
     "INSERT INTO webhook_deliveries (webhook_id, event, payload, status, next_retry_at) VALUES (?, ?, ?, 'pending', NOW())",
     [hook.id, event, body]
   );
+  recordWebhookStatus('pending');
   attemptDelivery(result.insertId, hook, body, event).catch(err => {
     console.error(`webhook 投递异常: delivery=${result.insertId} ${err.message}`);
   });
@@ -302,10 +307,10 @@ async function retryDelivery(webhookId, deliveryId, operator) {
   if (!operator.is_superuser && Number(hook.owner_id) !== Number(operator.id)) throw new Error('无权操作该webhook');
   const [upd] = await pool.execute(
     "UPDATE webhook_deliveries SET status = 'pending', attempts = 0, next_retry_at = NOW() " +
-    'WHERE id = ? AND webhook_id = ? AND status != \'success\'',
+    "WHERE id = ? AND webhook_id = ? AND status IN ('pending', 'failed')",
     [deliveryId, webhookId]
   );
-  if (upd.affectedRows !== 1) throw new Error('投递记录不存在或已成功');
+  if (upd.affectedRows !== 1) throw new Error('投递记录不存在或不可重试');
   return true;
 }
 
@@ -319,6 +324,7 @@ async function sendTest(id, operator) {
     "INSERT INTO webhook_deliveries (webhook_id, event, payload, status, next_retry_at) VALUES (?, 'ping', ?, 'pending', NOW())",
     [hook.id, body]
   );
+  recordWebhookStatus('pending');
   const r = await attemptDelivery(result.insertId, hook, body, 'ping');
   if (!r.ok) throw new Error('测试事件投递失败（检查 URL 可达性）');
   return true;

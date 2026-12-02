@@ -9,17 +9,19 @@
  */
 const rbacService = require('../services/rbacService');
 
-function requirePermission(permissionCode) {
+function requirePermission(required) {
   return async (req, res, next) => {
     try {
       // 超管自动通过
       if (req.isSuperuser) return next();
 
-      const has = await rbacService.hasPermission(req.currentUser.id, permissionCode);
-      if (!has) {
+      req.permissions = await rbacService.getPermissions(req.currentUser.id);
+      const codes = typeof required === 'function' ? required(req) : [required];
+      const missing = codes.find(code => !req.permissions.has(code));
+      if (missing) {
         return res.status(403).json({
           success: false,
-          message: `无操作权限（需要 ${permissionCode}）`,
+          message: `无操作权限（需要 ${missing}）`,
           errcode: '-1003'
         });
       }

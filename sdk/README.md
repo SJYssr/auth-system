@@ -58,6 +58,8 @@ assert hmac.compare_digest(expected, received_signature)
 
 事件类型：`card.activated`（首激）、`card.disabled`、`card.enabled`、`card.deleted`，payload 为 `{event, timestamp, data}`。
 
+使用 `data.app_id` 和 `data.card_id` 关联卡密。升级会将旧事件中的 `data.card` 换成对应的 `card_id`。卡号已删除或无法唯一匹配时，未成功的旧投递会脱敏归档并停止重试。
+
 
 ## Node.js 离线验签
 

@@ -4,10 +4,18 @@
 
 ## [Unreleased]
 
+### 商用流程与升级
+
+- 修复订单发货在关联新卡密时回滚的问题。已有明文卡在升级时会先校验、回填摘要和密文，再清除明文。遇到冲突会报告记录 ID 并中止。
+- 后台按角色和资源归属检查操作权限。查看卡密的角色需额外取得导出权限才能读取完整卡号。
+- 管理员改密或被禁用后，原设备会话立即失效。管理员个人设备的撤销路径迁至 `/api/admin/sessions/me/:id` 和 `/api/admin/sessions/me/all`。
+- 卡密事件通过 `data.card_id` 关联授权。升级会清洗历史审计和推送记录。无法关联原卡的未送达事件保留为归档记录，详见 [SDK 说明](sdk/README.md)。
+- 默认容器使用 Node.js 24 和独立 MySQL 备份卷。商业回归、正式旧库升级和从备份恢复授权订单均已纳入发布前 CI。反向代理、端口绑定与异机备份配置见 [部署指南](docs/deployment.md)。
+
 ### 安全（上线前阻断项修复）
 
 - **移除 `GET /api/setup`**：该接口在 `admins` 表为空时会向匿名请求返回超管创建凭据，等于给了任何人接管机会。现在唯一入口是带外口令 `POST /api/setup`（校验服务端 `SETUP_TOKEN`，恒定时间比较，未配置即整体关闭），并在事务内 `SELECT COUNT(*) ... FOR UPDATE` 防并发抢注。
-- **卡密明文不再落库**：`cards.card` 列改为恒为 NULL（迁移 `014_null_card_plaintext.sql`），创建/查询/展示全部改走 `card_hash`(HMAC) + `card_ciphertext`(AES-256-GCM)；列表搜索改为整卡 HMAC 精确匹配 + 后四位后缀模糊匹配；操作日志 `target_name` 只记掩码。
+- **卡密明文不再落库**：`cards.card` 列改为恒为 NULL（迁移 014、016），创建/查询/展示全部改走 `card_hash`(HMAC) + `card_ciphertext`(AES-256-GCM)；列表搜索改为整卡 HMAC 精确匹配 + 后四位后缀模糊匹配；操作日志 `target_name` 只记掩码。
 - **验证码只存摘要**：`captchas.captcha_code` 改为 HMAC-SHA256 摘要（迁移 `015_captcha_hash.sql`），校验用 `timingSafeEqual`，存量验证码作废。
 - **依赖漏洞清零（生产依赖）**：`express` 升 4.22.3（修复 `qs` DoS）、`sanitize-html` 与 `dompurify` 升级（修复 XSS 绕过）、`nodemailer` 升 10.4.0；`client` 侧 `vite`/`rollup`/`follow-redirects`/`vitest` 同步升级。`npm audit --omit=dev` 现为 0 漏洞。
 - **`TRUST_PROXY` 默认改为 `false`**（失败关闭）：未显式声明代理拓扑时不再信任 `X-Forwarded-For`，按 IP 的登录防爆破限流无法被伪造头绕过；反代部署需显式设 `TRUST_PROXY=1`。

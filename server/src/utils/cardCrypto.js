@@ -80,6 +80,7 @@ function cardSuffix(card) {
 function maskCard(card) {
   if (!card) return '';
   const s = String(card);
+  if (s.length <= 4) return '****';
   const suffix = s.slice(-4);
   return '*'.repeat(Math.max(s.length - 4, 4)) + suffix;
 }

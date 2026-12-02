@@ -69,7 +69,7 @@
           <el-icon><Refresh /></el-icon>
           重置筛选
         </el-button>
-        <el-button type="danger" @click="showDeleteDialog = true">
+        <el-button v-if="appStore.initializeInfo.login_status?.user?.is_superuser" type="danger" @click="showDeleteDialog = true">
           <el-icon><Delete /></el-icon>
           清理日志
         </el-button>
@@ -226,6 +226,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime } from '@/utils/datetime'
 
 import { ref, computed, onActivated } from 'vue'
@@ -233,6 +234,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Delete, Refresh } from '@element-plus/icons-vue'
 import { useBusinessStore } from '@/stores/modules/business'
 import { useListPage } from '@/composables/useListPage'
+
+const appStore = useAppStore()
 
 const store = useBusinessStore()
 

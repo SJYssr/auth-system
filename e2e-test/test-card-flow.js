@@ -49,6 +49,9 @@ async function seedAdmin(username, token, isSuper) {
     [username, `${username}@e2e.test`, '$2a$10$bZHV5mHWBkXQgdyLCYBOvOgOKlappkY/rN.zlkLWr.SbMvNQixeIu',
      isSuper ? 1 : 0, 'enabled', sha256(token), isSuper ? -1 : 2, isSuper ? -1 : 2]
   );
+  if (!isSuper) {
+    await db.execute("INSERT INTO admin_roles (admin_id, role_id) SELECT ?, id FROM roles WHERE name = 'publisher'", [r.insertId]);
+  }
   // a854792 起 auth 中间件只认 admin_sessions 表，静态 token 需同步建会话行
   await db.execute(
     'INSERT INTO admin_sessions (admin_id, token_hash, device_name, ip, user_agent, idle_expires_at, absolute_expires_at) ' +
@@ -167,7 +170,7 @@ async function cleanup() {
     // ===== 过期卡拦截（会话仍有效 + 卡已过期 → -1005） =====
     r = await j('GET', `/api/admin/cards?card=${expCard}`, null, superAuth);
     const expCardId = r.data?.data?.[0]?.id;
-    r = await j('PUT', `/api/admin/cards/${expCardId}`, { expires_at: '2000-01-01 00:00:00' }, superAuth);
+    r = await j('PUT', `/api/admin/cards/${expCardId}`, { card: expCard, expires_at: '2000-01-01 00:00:00' }, superAuth);
     record('把测试卡改为已过期', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
     r = await j('POST', '/heartbeat', { Softid: softid, Card: expCard, Token: expToken });
     record('过期卡心跳→-1005', r.data?.errcode === '-1005', `errcode=${r.data?.errcode}`);
@@ -182,6 +185,12 @@ async function cleanup() {
     record('会话列表包含c1活跃会话', !!c1Sess);
     r = await j('DELETE', `/api/admin/sessions/${c1Sess?.id}`, null, superAuth);
     record('踢下线成功', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    const [audit] = await db.execute(
+      "SELECT target_name, description, request_data FROM logs WHERE module = 'cards' AND ((action = 'kick_session' AND target_id = ?) OR (action = 'update' AND target_id = ?))",
+      [c1Sess.id, expCardId]
+    );
+    const auditText = JSON.stringify(audit);
+    record('踢线及编辑审计均不含卡密原文', audit.length >= 2 && !auditText.includes(c1) && !auditText.includes(expCard));
     r = await j('POST', '/heartbeat', { Softid: softid, Card: c1, Token: token2 });
     record('被踢会话心跳→-1002', r.data?.errcode === '-1002', `errcode=${r.data?.errcode}`);
 
@@ -207,11 +216,18 @@ async function cleanup() {
       record('禁用卡密触发事件', r.data?.success === true);
       await new Promise(resolve => setTimeout(resolve, 1500));
       server.close();
-      return { payload, secret };
+      return { payload, secret, hookUrl };
     })();
     record('webhook收到card.disabled推送', hookResult.payload?.event === 'card.disabled',
       hookResult.payload && JSON.stringify(hookResult.payload).slice(0, 100));
     if (hookResult.payload?.body && hookResult.payload?.signature) {
+      const [deliveries] = await db.execute(
+        "SELECT d.payload FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE w.url = ? AND d.event = 'card.disabled'",
+        [hookResult.hookUrl]
+      );
+      const data = JSON.parse(hookResult.payload.body).data;
+      record('Webhook 按卡密 ID 投递且持久化记录无明文', data.card_id === expCardId && !Object.hasOwn(data, 'card')
+        && !hookResult.payload.body.includes(expCard) && deliveries.length > 0 && deliveries.every(d => !d.payload.includes(expCard)));
       const expectSig = 'sha256=' + crypto.createHmac('sha256', hookResult.secret).update(hookResult.payload.body).digest('hex');
       record('webhook HMAC签名验证通过', hookResult.payload.signature === expectSig);
     } else {

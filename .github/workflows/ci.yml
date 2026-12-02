@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   lint-and-unit:
@@ -15,7 +16,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
 
       - name: 安装后端依赖
         run: npm ci --prefix server
@@ -54,7 +55,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
 
       - name: 导入数据库 schema
         run: mysql -h 127.0.0.1 -uroot -pe2e_test_root < server/schema.sql
@@ -119,7 +120,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
 
       - name: 导入数据库 schema 与 UI 种子
         run: |
@@ -184,3 +185,32 @@ jobs:
           DB_USER: root
           DB_PASSWORD: e2e_test_root
           DB_NAME: auth-system
+
+  commercial:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: 安装依赖及 Chromium
+        run: |
+          npm ci --prefix server
+          npm ci --prefix client
+          npm ci --prefix e2e-test
+          cd e2e-test && npx playwright install --with-deps chromium
+      - name: 商业流程、浏览器及已发布版本升级
+        run: npm --prefix e2e-test run test:commercial
+        env:
+          E2E_LEGACY_SCHEMA: '1'
+          E2E_COMMERCIAL_UI: '1'
+          E2E_FULL_FLOW: '1'
+
+  disaster-recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 验证发布镜像和隔离恢复后的订单与授权
+        run: bash e2e-test/test-backup-restore.sh

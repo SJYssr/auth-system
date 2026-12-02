@@ -3,6 +3,7 @@
  * 会话校验通过 adminSessionService（admin_sessions 表）。
  */
 const pool = require('../config/db');
+const rbacService = require('./rbacService');
 const adminSessionService = require('./adminSessionService');
 const { effectiveLimit } = require('../utils/quota');
 
@@ -16,13 +17,14 @@ async function getInitData(token) {
   let user = null;
   if (token) {
     const admin = await adminSessionService.validateSession(token);
-    if (admin) {
+    if (admin && (admin.is_superuser === 1 || !admin.expires_at || new Date(admin.expires_at) > new Date())) {
       isLoggedIn = true;
       user = {
         id: admin.id,
         username: admin.username,
         email: admin.email,
         is_superuser: admin.is_superuser,
+        permissions: admin.is_superuser === 1 ? [] : [...await rbacService.getPermissions(admin.id)],
         expires_at: admin.expires_at,
         max_apps: admin.max_apps,
         max_card_activations: admin.max_card_activations
@@ -52,21 +54,23 @@ async function getInitData(token) {
 
   // 应用列表和统计仅登录后可见
   let apps = [];
-  let stats = { total_apps: 0, total_cards: 0 };
-  if (isLoggedIn) {
-    const scope = user.is_superuser === 1 ? '' : ' AND owner_id = ?';
-    const values = user.is_superuser === 1 ? ['enabled'] : ['enabled', user.id];
-    const [appRows] = await pool.execute(
-      'SELECT id, app_name, description, icon_url, version, is_free FROM apps WHERE status = ?' + scope,
-      values
-    );
-    apps = appRows;
-    const [appCount] = await pool.execute('SELECT COUNT(*) as total FROM apps WHERE status = ?' + scope, values);
-    const [cardCount] = await pool.execute('SELECT COUNT(*) as total FROM cards' + (user.is_superuser === 1 ? '' : ' WHERE owner_id = ?'), user.is_superuser === 1 ? [] : [user.id]);
-    stats = {
-      total_apps: appCount[0].total,
-      total_cards: cardCount[0].total
-    };
+  const stats = { total_apps: 0, total_cards: 0 };
+  if (user) {
+    const superuser = user.is_superuser === 1;
+    const ownerScope = superuser ? '' : ' AND owner_id = ?';
+    const owner = superuser ? [] : [user.id];
+    if (superuser || user.permissions.includes('app:view')) {
+      const [rows] = await pool.execute(
+        'SELECT id, app_name, description, icon_url, version, is_free FROM apps WHERE status = ?' + ownerScope,
+        ['enabled', ...owner]
+      );
+      apps = rows;
+      stats.total_apps = rows.length;
+    }
+    if (superuser || user.permissions.includes('card:view')) {
+      const [[count]] = await pool.execute('SELECT COUNT(*) AS total FROM cards WHERE 1=1' + ownerScope, owner);
+      stats.total_cards = count.total;
+    }
   }
 
   return {

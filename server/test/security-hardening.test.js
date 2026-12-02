@@ -19,6 +19,15 @@ const cardCrypto = require('../src/utils/cardCrypto');
 const bootstrap = require('../src/utils/bootstrap');
 const cardService = require('../src/services/cardService');
 const captchaService = require('../src/services/captchaService');
+const { safeRequestPath } = require('../src/utils/observability');
+
+test('后台卡密列表和会话搜索不在访问日志保留卡号', () => {
+  for (const key of ['card_content', 'card', 'keyword']) {
+    const safe = safeRequestPath({ originalUrl: '/api/admin/cards?' + key + '=secret-card&page=2' });
+    assert.ok(!safe.includes('secret-card'));
+    assert.ok(safe.includes('page=2'));
+  }
+});
 
 function stubConnection(t, { adminCount = 0 } = {}) {
   const calls = [];

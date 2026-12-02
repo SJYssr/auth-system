@@ -2,7 +2,7 @@
   <el-main>
     <!-- 操作栏 -->
     <div class="search-section">
-      <el-button type="primary" @click="openCreate">
+      <el-button v-if="appStore.can('webhook:manage')" type="primary" @click="openCreate">
         <el-icon><Plus /></el-icon>
         新建 Webhook
       </el-button>
@@ -32,10 +32,10 @@
         </el-table-column>
         <el-table-column label="操作" width="290" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" @click="handleTest(row)">测试</el-button>
+            <el-button v-if="appStore.can('webhook:manage')" size="small" @click="handleTest(row)">测试</el-button>
             <el-button size="small" @click="openDeliveries(row)">投递记录</el-button>
-            <el-button size="small" @click="openEdit(row)">编辑</el-button>
-            <el-button type="danger" size="small" @click="handleDelete(row)">删除</el-button>
+            <el-button v-if="appStore.can('webhook:manage')" size="small" @click="openEdit(row)">编辑</el-button>
+            <el-button v-if="appStore.can('webhook:manage')" type="danger" size="small" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
         <template #empty>
@@ -110,7 +110,7 @@
         </el-table-column>
         <el-table-column label="操作" width="90" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="row.status !== 'success'" size="small" type="primary" link @click="handleRetryDelivery(row)">重试</el-button>
+            <el-button v-if="appStore.can('webhook:manage') && ['pending', 'failed'].includes(row.status)" size="small" type="primary" link @click="handleRetryDelivery(row)">重试</el-button>
           </template>
         </el-table-column>
         <template #empty>
@@ -126,6 +126,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime } from '@/utils/datetime'
 
 import { ref, reactive, onMounted } from 'vue'
@@ -134,6 +135,8 @@ import { Plus } from '@element-plus/icons-vue'
 import { superWebhookService, superAppService } from '@/utils/service'
 
 // 统一时间格式：2026年11月08日 19:20:04（见 utils/datetime.js）
+const appStore = useAppStore()
+
 const formatTime = formatDateTime
 
 const allEvents = ['card.activated', 'card.disabled', 'card.enabled', 'card.deleted']
@@ -237,7 +240,7 @@ const deliveriesHookId = ref(null)
 const deliveriesHookName = ref('')
 const deliveryPagination = ref({ page: 1, per_page: 10, total_records: 0 })
 
-const deliveryStatusText = (status) => ({ pending: '重试中', success: '成功', failed: '失败' }[status] || status)
+const deliveryStatusText = (status) => ({ pending: '重试中', success: '成功', failed: '失败', archived: '已归档' }[status] || status)
 const deliveryStatusType = (status) => ({ pending: 'warning', success: 'success', failed: 'danger' }[status] || 'info')
 
 const fetchDeliveries = async () => {

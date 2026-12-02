@@ -44,8 +44,25 @@ async function login(username, password, ip, userAgent) {
     }
   }
 
-  // 通过 adminSessionService 创建会话（支持多设备登录）
-  const { token } = await adminSessionService.createSession(admin.id, ip, userAgent);
+  // 改密使用同一账户行的写锁。在密码核验后重新确认凭据，避免并发改密后签发旧密码会话。
+  const conn = await pool.getConnection();
+  let session;
+  try {
+    await conn.beginTransaction();
+    const [current] = await conn.execute(
+      "SELECT id FROM admins WHERE id = ? AND BINARY password = ? AND status = 'enabled' " +
+      'AND (is_superuser = 1 OR expires_at IS NULL OR expires_at > NOW()) FOR SHARE',
+      [admin.id, admin.password]
+    );
+    if (!current.length) throw new Error('用户名或密码错误');
+    session = await adminSessionService.createSession(admin.id, ip, userAgent, conn);
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
 
   // 计算有效额度（基础 + 临时套餐）
   let effectiveMaxApps = admin.max_apps;
@@ -70,7 +87,7 @@ async function login(username, password, ip, userAgent) {
   }
 
   return {
-    token,
+    token: session.token,
     admin: {
       id: admin.id,
       username: admin.username,

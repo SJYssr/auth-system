@@ -9,9 +9,11 @@
 -- 双重编码入库，导致整站数据乱码。
 SET NAMES utf8mb4;
 
+-- BEGIN standalone database selection
 CREATE DATABASE IF NOT EXISTS `auth-system`
   DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 USE `auth-system`;
+-- END standalone database selection
 
 -- 管理员表
 CREATE TABLE IF NOT EXISTS admins (
@@ -77,7 +79,7 @@ CREATE TABLE IF NOT EXISTS apps (
 CREATE TABLE IF NOT EXISTS cards (
     id INT AUTO_INCREMENT PRIMARY KEY,
     app_id INT NOT NULL,
-    card VARCHAR(128) NULL COMMENT '已废弃：明文卡号不再写入（014 迁移起恒为 NULL），仅保留列以兼容旧库',
+    card VARCHAR(128) NULL COMMENT '旧版卡号；迁移 016 完成后清空',
     card_hash CHAR(64) NULL COMMENT 'HMAC-SHA256(pepper, card)，用于登录查询',
     card_ciphertext TEXT NULL COMMENT 'AES-256-GCM 密文，用于后台可逆展示',
     card_suffix VARCHAR(8) NULL COMMENT '后4位，用于列表显示 ****MNOP',
@@ -104,6 +106,7 @@ CREATE TABLE IF NOT EXISTS cards (
     CONSTRAINT chk_cards_price  CHECK (price >= 0),
     FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE,
     INDEX idx_cards_card_hash (card_hash),
+    UNIQUE INDEX uk_cards_app_hash (app_id, card_hash),
     INDEX idx_cards_status (status),
     INDEX idx_cards_token (token),
     INDEX idx_cards_expires_at (expires_at),

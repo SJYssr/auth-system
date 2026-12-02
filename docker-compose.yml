@@ -7,18 +7,19 @@
 #   curl http://localhost:3000/health   # 返回 {"status":"ok"} 即就绪
 services:
   db:
-    image: mysql:8.0
+    build:
+      context: .
+      target: database
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_root_password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请设置 MySQL root 密码}
       MYSQL_DATABASE: ${DB_NAME:-auth-system}
       MYSQL_USER: ${DB_USER:-auth_admin}
-      MYSQL_PASSWORD: ${DB_PASSWORD:-change_db_password}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?请设置数据库应用账号密码}
     volumes:
       - db-data:/var/lib/mysql
-      - ./server/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     ports:
       # 仅绑定本机回环，便于本地运行 e2e 测试直连数据库；生产如无需可删除
-      - "127.0.0.1:33061:3306"
+      - "127.0.0.1:${DB_HOST_PORT:-33061}:3306"
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
       interval: 5s
@@ -33,10 +34,11 @@ services:
       DB_HOST: db
       DB_PORT: 3306
       DB_USER: ${DB_USER:-auth_admin}
-      DB_PASSWORD: ${DB_PASSWORD:-change_db_password}
+      DB_PASSWORD: ${DB_PASSWORD:?请设置数据库应用账号密码}
       DB_NAME: ${DB_NAME:-auth-system}
       CORS_ORIGINS: ${CORS_ORIGINS:-}
-      TRUST_PROXY: ${TRUST_PROXY:-1}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       # 初始管理员（首启动 admins 为空时创建）
       INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
@@ -55,11 +57,37 @@ services:
       SMTP_SECURE: ${SMTP_SECURE:-}
       ADMIN_EXPIRY_REMIND_DAYS: ${ADMIN_EXPIRY_REMIND_DAYS:-}
     ports:
-      - "${PORT:-3000}:3000"
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
     depends_on:
       db:
         condition: service_healthy
     restart: unless-stopped
 
+  backup:
+    image: mysql:8.0
+    entrypoint: ["bash", "/usr/local/bin/mysql-backup.sh", "loop"]
+    environment:
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_USER: ${DB_USER:-auth_admin}
+      DB_PASSWORD: ${DB_PASSWORD:?请设置数据库应用账号密码}
+      DB_NAME: ${DB_NAME:-auth-system}
+      BACKUP_PATH: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+    volumes:
+      - backup-data:/backups
+      - ./server/scripts/mysql-backup.sh:/usr/local/bin/mysql-backup.sh:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "/usr/local/bin/mysql-backup.sh", "health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+
 volumes:
+  backup-data:
   db-data:

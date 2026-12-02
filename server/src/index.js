@@ -16,6 +16,7 @@ const observability = require('./utils/observability');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+app.use(observability.metricsMiddleware);
 
 // 信任代理以获取真实客户端IP。
 // 默认 false（失败关闭）：未显式声明代理拓扑时一律使用 socket 地址，
@@ -168,20 +169,11 @@ function buildAllowedOrigins(publicIp) {
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true, limit: '1mb' }));
   // 自定义 morgan token 过滤敏感查询参数
-morgan.token('safe-url', (req) => {
-  const u = new URL(req.originalUrl || req.url, 'http://localhost');
-  for (const key of u.searchParams.keys()) {
-    if (['token', 'password', 'secret', 'key'].includes(key.toLowerCase())) {
-      u.searchParams.set(key, '***');
-    }
-  }
-  return u.pathname + u.search;
-});
-app.use(morgan('[:date[iso]] :method :safe-url :status :response-time ms'));
+  morgan.token('safe-url', observability.safeRequestPath);
+  app.use(morgan('[:date[iso]] :method :safe-url :status :response-time ms'));
 
-  // 可观测性：request_id + 结构化日志 + metrics 收集
+  // 为后续业务请求分配 request_id
   app.use(observability.requestIdMiddleware);
-  app.use(observability.metricsMiddleware);
 
   // 限流统一走 MySQL 共享存储（rate_limits 表）：多实例部署共享计数，
   // 单实例下计数也不再随重启清零；存储故障时 fail-open 放行（见 utils/rateLimitStore.js）

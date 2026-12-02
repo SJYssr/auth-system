@@ -19,15 +19,6 @@ async function getPermissions(adminId) {
   return new Set(rows.map(r => r.code));
 }
 
-/** 超管直接拥有全部权限 */
-async function hasPermission(adminId, permissionCode) {
-  const [admin] = await pool.execute('SELECT is_superuser FROM admins WHERE id = ?', [adminId]);
-  if (admin.length > 0 && admin[0].is_superuser === 1) return true;
-
-  const perms = await getPermissions(adminId);
-  return perms.has(permissionCode);
-}
-
 /** 角色列表 */
 async function getRoles() {
   const [rows] = await pool.execute('SELECT * FROM roles ORDER BY sort_order, id');
@@ -56,9 +47,11 @@ async function setRolePermissions(roleId, permissionIds) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const [roles] = await conn.execute('SELECT id FROM roles WHERE id = ? FOR UPDATE', [roleId]);
+    if (!roles.length) throw new Error('角色不存在');
     await conn.execute('DELETE FROM role_permissions WHERE role_id = ?', [roleId]);
-    for (const pid of permissionIds) {
-      await conn.execute('INSERT IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)', [roleId, pid]);
+    for (const pid of new Set(permissionIds)) {
+      await conn.execute('INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)', [roleId, pid]);
     }
     await conn.commit();
   } catch (err) {
@@ -74,9 +67,11 @@ async function setAdminRoles(adminId, roleIds) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const [admins] = await conn.execute('SELECT id FROM admins WHERE id = ? FOR UPDATE', [adminId]);
+    if (!admins.length) throw new Error('管理员不存在');
     await conn.execute('DELETE FROM admin_roles WHERE admin_id = ?', [adminId]);
-    for (const rid of roleIds) {
-      await conn.execute('INSERT IGNORE INTO admin_roles (admin_id, role_id) VALUES (?, ?)', [adminId, rid]);
+    for (const rid of new Set(roleIds)) {
+      await conn.execute('INSERT INTO admin_roles (admin_id, role_id) VALUES (?, ?)', [adminId, rid]);
     }
     await conn.commit();
   } catch (err) {
@@ -100,7 +95,6 @@ async function getAdminRoles(adminId) {
 
 module.exports = {
   getPermissions,
-  hasPermission,
   getRoles,
   getPermissionsList,
   getRolePermissions,

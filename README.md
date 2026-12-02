@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/SJYssr/auth-system/actions/workflows/ci.yml/badge.svg)](https://github.com/SJYssr/auth-system/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SJYssr/auth-system?color=046A82)](https://github.com/SJYssr/auth-system/releases/latest)
-[![Node](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?logo=node.js&logoColor=fff)](https://nodejs.org/)
+[![Node](https://img.shields.io/badge/Node.js-24_LTS-339933?logo=node.js&logoColor=fff)](https://nodejs.org/)
 [![MySQL](https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql&logoColor=fff)](https://www.mysql.com/)
 [![Docker](https://img.shields.io/badge/Docker-一键部署-2496ED?logo=docker&logoColor=fff)](#方式一docker-一键部署推荐)
 [![License](https://img.shields.io/github/license/SJYssr/auth-system?color=green)](LICENSE)
@@ -25,7 +25,7 @@
 | 权限与归属 | 多管理员协同不串数据 | 超管/普管分级、资源按创建者隔离、管理员账号到期与续期、**到期邮件提醒** |
 | 配额套餐体系 | 控制发放规模 | 基础配额 + 限时临时套餐叠加，生成与首激双重校验 |
 | 运营支撑 | 可审计、可解释 | 操作日志（脱敏）、错误码字典、内置 API 文档、网站配置 |
-| 一键部署 | 快速私有化 | Docker Compose 起 MySQL + 应用，schema 自动导入，健康检查；限流/验证码落库支持多实例 |
+| 一键部署 | 快速私有化 | Docker Compose 启动 MySQL、应用与每日备份，初始化表结构，提供健康检查 |
 
 ## 快速开始
 
@@ -40,11 +40,13 @@ docker compose up -d --build
 curl --fail http://localhost:3000/health   # {"status":"ok"} 即就绪
 ```
 
-打开 `http://localhost:3000`，使用 `.env` 中配置的 `INITIAL_ADMIN_USERNAME` / `INITIAL_ADMIN_PASSWORD` 登录。系统不提供默认管理员账号。签名私钥应持久保存，不能每次重启重新生成。详细的代理配置、备份恢复、升级与排障见 [docs/deployment.md](docs/deployment.md)。
+本机打开 `http://localhost:3000`，用 `.env` 中的初始管理员账号登录。默认端口仅监听回环地址，`TRUST_PROXY=false`。公网部署使用 HTTPS 反代，确认请求均经过单层代理后再设置 `TRUST_PROXY=1`。
+
+默认备份服务将每日 MySQL 快照保留在独立卷中 7 天。请异地保存快照及配套的 `CARD_PEPPER`、`LICENSE_SIGNING_KEY`。运行 `bash e2e-test/test-backup-restore.sh` 可在独立环境验证订单、授权和恢复后的登录。[部署与恢复指南](docs/deployment.md)
 
 ### 方式二：源码部署
 
-环境要求：Node.js ≥ 18、MySQL ≥ 8.0。
+环境要求：Node.js 24 LTS、MySQL ≥ 8.0。
 
 ```bash
 # 1. 初始化数据库（含表结构、错误码字典等种子数据；初始超管通过环境变量创建）
@@ -104,7 +106,7 @@ auth-system/
 ├── sdk/                   # Python/C#/Java 客户端 SDK
 ├── docs/                  # 部署与开发文档
 ├── Dockerfile             # 多阶段构建（前端产物 + 后端运行时）
-└── docker-compose.yml     # MySQL 8 + 应用一键栈
+└── docker-compose.yml     # MySQL 8、应用及备份服务
 ```
 
 ## 版本记录与升级

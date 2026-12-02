@@ -25,17 +25,20 @@ function requestIdMiddleware(req, res, next) {
 /**
  * 结构化日志中间件：记录每个请求的方法/路径/状态/耗时/request_id
  */
-function requestLogger(req, res, next) {
-  const start = Date.now();
-  const { method } = req;
-  // 过滤敏感查询参数
+function safeRequestPath(req) {
   const url = new URL(req.originalUrl || req.url, 'http://localhost');
-  for (const key of url.searchParams.keys()) {
-    if (['token', 'password', 'secret', 'key'].includes(key.toLowerCase())) {
+  for (const key of [...url.searchParams.keys()]) {
+    if (['token', 'password', 'secret', 'key', 'card', 'card_content', 'keyword'].includes(key.toLowerCase())) {
       url.searchParams.set(key, '***');
     }
   }
-  const path = url.pathname + url.search;
+  return url.pathname + url.search;
+}
+
+function requestLogger(req, res, next) {
+  const start = Date.now();
+  const { method } = req;
+  const path = safeRequestPath(req);
 
   res.on('finish', () => {
     const latency = Date.now() - start;
@@ -68,13 +71,29 @@ const metrics = {
   loginSuccesses: 0,
   cardActivations: 0,
   webhookPending: 0,
+  webhookDelivered: 0,
   webhookFailed: 0,
   startTime: Date.now()
 };
 
 /** 记录 HTTP 请求 */
-function recordHttpRequest(method, path, statusCode, latencyMs) {
-  const key = `${method} ${path}`;
+const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const ROUTER_MOUNTS = new Set(['/api/admin', '/api/public']);
+
+function metricRoute(req, status) {
+  const route = req.route?.path;
+  if (typeof route === 'string' && route !== '*') {
+    const mount = (req.baseUrl || '').toLowerCase();
+    return (ROUTER_MOUNTS.has(mount) ? mount : '') + route;
+  }
+  if (status === 404) return 'unmatched';
+  if (status < 400) return 'static_or_fallback';
+  return 'middleware';
+}
+
+function recordHttpRequest(method, route, latencyMs) {
+  // Only registered templates and fixed fallbacks reach this map.
+  const key = `${METHODS.has(method) ? method : 'OTHER'} ${route}`;
   metrics.httpRequestsTotal.set(key, (metrics.httpRequestsTotal.get(key) || 0) + 1);
   if (!metrics.httpLatencyBuckets.has(key)) metrics.httpLatencyBuckets.set(key, []);
   const buckets = metrics.httpLatencyBuckets.get(key);
@@ -97,6 +116,7 @@ function recordCardActivation() {
 /** 记录 webhook 状态 */
 function recordWebhookStatus(status) {
   if (status === 'pending') metrics.webhookPending++;
+  else if (status === 'success') metrics.webhookDelivered++;
   else if (status === 'failed') metrics.webhookFailed++;
 }
 
@@ -122,20 +142,20 @@ function prometheusMetrics() {
   lines.push(`# HELP http_requests_total Total HTTP requests`);
   lines.push(`# TYPE http_requests_total counter`);
   for (const [key, count] of metrics.httpRequestsTotal) {
-    lines.push(`http_requests_total{route="${key}"} ${count}`);
+    lines.push(`http_requests_total{route=${JSON.stringify(key)}} ${count}`);
   }
 
   lines.push(`# HELP http_request_duration_p95_ms P95 latency in milliseconds`);
   lines.push(`# TYPE http_request_duration_p95_ms gauge`);
   for (const [key, buckets] of metrics.httpLatencyBuckets) {
-    lines.push(`http_request_duration_p95_ms{route="${key}"} ${p95(buckets)}`);
+    lines.push(`http_request_duration_p95_ms{route=${JSON.stringify(key)}} ${p95(buckets)}`);
   }
 
-  lines.push(`# HELP login_failures_total Total failed logins`);
+  lines.push(`# HELP login_failures_total Rejected administrator and card login handler calls`);
   lines.push(`# TYPE login_failures_total counter`);
   lines.push(`login_failures_total ${metrics.loginFailures}`);
 
-  lines.push(`# HELP login_successes_total Total successful logins`);
+  lines.push(`# HELP login_successes_total Successful administrator and card login handler calls`);
   lines.push(`# TYPE login_successes_total counter`);
   lines.push(`login_successes_total ${metrics.loginSuccesses}`);
 
@@ -143,11 +163,15 @@ function prometheusMetrics() {
   lines.push(`# TYPE card_activations_total counter`);
   lines.push(`card_activations_total ${metrics.cardActivations}`);
 
-  lines.push(`# HELP webhook_pending_total Pending webhook deliveries`);
+  lines.push(`# HELP webhook_pending_total New webhook delivery records enqueued by this process`);
   lines.push(`# TYPE webhook_pending_total counter`);
   lines.push(`webhook_pending_total ${metrics.webhookPending}`);
 
-  lines.push(`# HELP webhook_failed_total Failed webhook deliveries`);
+  lines.push(`# HELP webhook_delivered_total Webhook deliveries this process marked successful`);
+  lines.push(`# TYPE webhook_delivered_total counter`);
+  lines.push(`webhook_delivered_total ${metrics.webhookDelivered}`);
+
+  lines.push(`# HELP webhook_failed_total Webhook deliveries this process marked failed after exhausting retries`);
   lines.push(`# TYPE webhook_failed_total counter`);
   lines.push(`webhook_failed_total ${metrics.webhookFailed}`);
 
@@ -161,18 +185,17 @@ function metricsMiddleware(req, res, next) {
   const start = Date.now();
   res.on('finish', () => {
     const latency = Date.now() - start;
-    const path = new URL(req.originalUrl || req.url, 'http://localhost').pathname;
-    recordHttpRequest(req.method, path, res.statusCode, latency);
+    recordHttpRequest(req.method, metricRoute(req, res.statusCode), latency);
   });
   next();
 }
 
 module.exports = {
+  safeRequestPath,
   requestIdMiddleware,
   requestLogger,
   metricsMiddleware,
   prometheusMetrics,
-  recordHttpRequest,
   recordLogin,
   recordCardActivation,
   recordWebhookStatus,

@@ -41,7 +41,7 @@
           <template #default="{ row }">{{ formatTime(row.token_expires_at) }}</template>
         </el-table-column>
         <el-table-column prop="login_count" label="登录次数" width="90" align="center" />
-        <el-table-column label="操作" width="110" fixed="right">
+        <el-table-column v-if="appStore.can('session:manage')" label="操作" width="110" fixed="right">
           <template #default="{ row }">
             <el-button type="danger" size="small" @click="handleKick(row)">踢下线</el-button>
           </template>
@@ -62,6 +62,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime } from '@/utils/datetime'
 
 import { ref, reactive, onMounted } from 'vue'
@@ -70,6 +71,8 @@ import { Search, Refresh } from '@element-plus/icons-vue'
 import { superSessionService, superAppService } from '@/utils/service'
 
 // 统一时间格式：2026年11月08日 19:20:04（见 utils/datetime.js）
+const appStore = useAppStore()
+
 const formatTime = formatDateTime
 
 const sessions = ref([])

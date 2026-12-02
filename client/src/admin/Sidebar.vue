@@ -100,7 +100,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '@/stores/modules/app'
 import {
@@ -116,16 +116,13 @@ import {
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
+const router = useRouter()
 const store = useAppStore()
 const { isCollapse } = storeToRefs(store)
 
 // 移动端检测
 const isMobile = ref(false)
 const mobileDrawerVisible = ref(false)
-
-const login_is_superuser = computed(() => {
-  return !!store?.initializeInfo?.login_status?.user?.is_superuser
-})
 
 // 检测屏幕尺寸
 const checkScreenSize = () => {
@@ -173,33 +170,7 @@ defineExpose({
   isMobile
 })
 
-// 非超管可见菜单：仪表盘 + 应用管理（本人数据，后端按 owner 隔离）+ API 文档（只读）
-const normalMenus = [
-  { path: '/admin/dashboard', icon: 'Monitor', title: '仪表盘' },
-  {
-    path: '/admin/app-management',
-    icon: 'Management',
-    title: '应用管理',
-    children: [
-      { path: '/admin/apps', icon: 'Grid', title: '应用列表' },
-      { path: '/admin/cards', icon: 'Tickets', title: '卡密管理' },
-      { path: '/admin/sessions', icon: 'Connection', title: '在线会话' },
-      { path: '/admin/webhooks', icon: 'Bell', title: 'Webhook 推送' },
-      { path: '/admin/versions', icon: 'Upload', title: '版本管理' }
-    ]
-  },
-  {
-    path: '/admin/api-management',
-    icon: 'Management',
-    title: 'API管理',
-    children: [
-      { path: '/admin/apis', icon: 'Grid', title: 'API列表' },
-      { path: '/admin/error-codes', icon: 'DocumentCopy', title: '错误码对照表' }
-    ]
-  }
-]
-
-const superMenus = [
+const menus = [
   { path: '/admin/dashboard', icon: 'Monitor', title: '仪表盘' },
   {
     path: '/admin/app-management',
@@ -227,7 +198,17 @@ const superMenus = [
   { path: '/admin/datas', icon: 'Setting', title: '网站设置' }
 ]
 
-const visibleMenus = computed(() => (login_is_superuser.value ? superMenus : normalMenus))
+function canOpen(item) {
+  const { permission, superuserOnly } = router.resolve(item.path).meta
+  if (superuserOnly) return Boolean(store.initializeInfo.login_status?.user?.is_superuser)
+  return !permission || store.can(permission)
+}
+
+const visibleMenus = computed(() => menus.flatMap(menu => {
+  if (!menu.children) return canOpen(menu) ? [menu] : []
+  const children = menu.children.filter(canOpen)
+  return children.length ? [{ ...menu, children }] : []
+}))
 </script>
 
 <style scoped>

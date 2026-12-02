@@ -11,18 +11,19 @@ docker compose up -d --build
 curl --fail http://localhost:3000/health   # {"status":"ok"} 即就绪
 ```
 
-首次启动时 `server/schema.sql` 由 MySQL 官方镜像的初始化机制自动导入（建库、建表、错误码字典、API 文档种子数据）。初始管理员由 `INITIAL_ADMIN_USERNAME` / `INITIAL_ADMIN_PASSWORD` 创建，没有默认密码。数据持久化在名为 `auth-system_db-data` 的 Docker 卷中。
+首次启动时，MySQL 官方镜像创建 `DB_NAME` 指定的空库，初始化脚本将 `server/schema.sql` 导入该库（建库、建表、错误码字典、API 文档种子数据）。初始管理员由 `INITIAL_ADMIN_USERNAME` / `INITIAL_ADMIN_PASSWORD` 创建，没有默认密码。数据持久化在名为 `auth-system_db-data` 的 Docker 卷中。
 
 | 服务 | 说明 |
 |---|---|
-| `app` | Node.js 后端 + 同源托管的前端构建产物，暴露 `${PORT:-3000}` |
+| `app` | Node.js 后端 + 同源托管的前端构建产物，默认监听宿主机 `127.0.0.1:${PORT:-3000}`，供本机反代访问 |
 | `db` | MySQL 8.0，仅绑定宿主机 `127.0.0.1:33061`（供本地测试直连，生产可删除该映射） |
+| `backup` | MySQL 8 客户端，每日备份到独立的 `backup-data` 卷 |
 
-健康检查：容器自带 `HEALTHCHECK`（`/health`），`docker compose ps` 可见 healthy 状态。
+容器自带 `HEALTHCHECK`（`/health`），`docker compose ps` 可见 healthy 状态。
 
 ## 方式二：源码部署
 
-环境要求：Node.js ≥ 18、MySQL ≥ 8.0。
+环境要求：Node.js 24 LTS、MySQL ≥ 8.0。
 
 ```bash
 # 1. 初始化数据库（含默认数据；已有旧库只执行文件末尾的增量段落）
@@ -41,7 +42,9 @@ cd client && npm ci && npm run build
 
 ```nginx
 server {
-    listen 80;
+    listen 443 ssl;
+    ssl_certificate     /etc/nginx/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
     server_name your-domain.com;
 
     location / {
@@ -52,7 +55,7 @@ server {
 }
 ```
 
-后端已设置 `trust proxy 1`，会正确解析经一层代理转发后的真实客户端 IP（限流按该 IP 生效）。服务启动时会自动探测公网 IP 加入 CORS 白名单；使用域名/HTTPS 时请在 `.env` 配置 `CORS_ORIGINS`。
+应用端口和数据库端口默认仅监听宿主机回环地址。生产域名应在反向代理上配置 HTTPS。在单层反代场景设置 `TRUST_PROXY=1`，按真实客户端 IP 限流。异机反代可通过 `APP_BIND_ADDRESS` 指定内网地址，并通过防火墙仅放行该代理访问应用端口。服务启动时会自动探测公网 IP 加入 CORS 白名单；使用域名/HTTPS 时请在 `.env` 配置 `CORS_ORIGINS`。
 
 同源部署无需为前端单独配置；若前后端分域部署，必须把前端域名加入 `CORS_ORIGINS`。
 
@@ -92,15 +95,30 @@ server {
 
 ## 备份与恢复
 
-```bash
-# 备份（Docker 部署）
-docker exec auth-system-db-1 mysqldump -uauth_admin -p<密码> auth-system > backup-$(date +%F).sql
+Compose 的 `backup` 服务在应用首次健康后立即生成全库快照，此后每 24 小时执行一次。备份保存在独立命名卷 `backup-data` 的 `/backups`。转储成功、gzip 完整性检查通过后才会发布文件和清理过期快照。默认保留 7 天，可设置 `BACKUP_RETENTION_DAYS`。失败后 5 分钟重试，健康检查报告最近失败或超过 26 小时没有成功快照。请将备份服务的健康状态接入告警。
 
-# 恢复
-docker exec -i auth-system-db-1 mysql -uauth_admin -p<密码> auth-system < backup-2026-09-19.sql
+升级前手动创建并导出一份新的快照。下列操作在项目目录执行，目标为当前目录。
+
+```bash
+archive=$(docker compose exec -T backup bash /usr/local/bin/mysql-backup.sh once)
+docker compose cp "backup:$archive" .
+gzip -t "./${archive##*/}"
 ```
 
-源码部署直接使用本机 `mysqldump/mysql` 即可。建议每日定时备份并保留 7 天以上。
+命名卷与主库位于同一宿主机。将快照加密复制到独立存储并定期核验。通过密钥管理系统另存同一部署的 `CARD_PEPPER` 与 `LICENSE_SIGNING_KEY`。恢复时，先在隔离 MySQL 8 实例创建空库，再使用有权写入该库的账号导入。下列示例要求 `restore` 为已配置的 mysql login-path，指向隔离实例，并已创建空库 `auth_restore`。
+
+```bash
+set -o pipefail
+gzip -dc "./${archive##*/}" | mysql --login-path=restore --default-character-set=utf8mb4 auth_restore
+```
+
+在隔离应用配置中指向恢复库并注入历史密钥，核对已发货订单的金额、库存、卡密和设备绑定，再验证存量卡登录、到期及撤销状态。确认业务校验通过后，由运维切换连接。可执行仓库中的完整恢复演练，脚本会创建并清理独立 Compose 项目和第二个 MySQL 实例。
+
+```bash
+bash e2e-test/test-backup-restore.sh
+```
+
+源码部署可安装与服务端匹配的 MySQL 8 客户端和 Bash，设置 `BACKUP_ENABLED=true`、持久的 `BACKUP_PATH` 及保留天数，再由单个应用实例调度同一备份脚本。容量、备份周期与异地复制频率决定实际可恢复的数据范围，应基于业务量测量恢复耗时。
 
 ## 数据乱码的预防与修复
 

@@ -3,8 +3,8 @@
  *
  * 工作流：
  *   1. 启动时调用 runMigrations()，检查 schema_migrations 表
- *   2. 扫描 migrations/ 目录下的 .sql 文件，按文件名排序
- *   3. 逐个执行未应用的迁移，每个文件包在一个事务中
+ *   2. 扫描 migrations/ 目录下的 SQL 和 JS 文件，按文件名排序
+ *   3. 持有库级迁移锁，逐个执行未应用的迁移。MySQL DDL 会隐式提交
  *   4. 记录已执行的迁移到 schema_migrations 表
  *
  * 迁移文件命名约定：
@@ -23,8 +23,8 @@ const pool = require('../config/db');
 const MIGRATIONS_DIR = path.join(__dirname, '../../migrations');
 
 /** 确保 schema_migrations 表存在 */
-async function ensureMigrationsTable() {
-  await pool.execute(`
+async function ensureMigrationsTable(db = pool) {
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version VARCHAR(255) PRIMARY KEY,
       applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -33,9 +33,9 @@ async function ensureMigrationsTable() {
 }
 
 /** 获取已应用的迁移版本列表 */
-async function getAppliedMigrations() {
-  await ensureMigrationsTable();
-  const [rows] = await pool.execute('SELECT version FROM schema_migrations ORDER BY version');
+async function getAppliedMigrations(db = pool) {
+  await ensureMigrationsTable(db);
+  const [rows] = await db.execute('SELECT version FROM schema_migrations ORDER BY version');
   return new Set(rows.map(r => r.version));
 }
 
@@ -132,42 +132,47 @@ async function runMigrations() {
     return [];
   }
 
-  const applied = await getAppliedMigrations();
   const files = fs.readdirSync(MIGRATIONS_DIR)
-    .filter(f => f.endsWith('.sql'))
+    .filter(f => /\.(sql|js)$/.test(f))
     .sort();
-
   const newlyApplied = [];
-
-  for (const file of files) {
-    const version = file.replace(/\.sql$/, '');
-    if (applied.has(version)) continue;
-
-    const filePath = path.join(MIGRATIONS_DIR, file);
-    const sql = fs.readFileSync(filePath, 'utf8');
-    const statements = splitSql(sql);
-
-    const conn = await pool.getConnection();
-    try {
+  const conn = await pool.getConnection();
+  try {
+    // One connection owns this lock throughout, including DDL's implicit commits.
+    const [[lock]] = await conn.execute("SELECT GET_LOCK(SHA2(CONCAT('auth-migrations:', DATABASE()), 256), 120) AS acquired");
+    if (lock.acquired !== 1) throw new Error('等待数据库迁移锁超时');
+    const applied = await getAppliedMigrations(conn);
+    for (const file of files) {
+      const version = path.parse(file).name;
+      if (applied.has(version)) continue;
+      const filePath = path.join(MIGRATIONS_DIR, file);
       await conn.beginTransaction();
-      for (const stmt of statements) {
-        if (await statementTargetExists(conn, stmt)) {
-          console.log(`   ↳ 跳过已存在的对象: ${stmt.replace(/\s+/g, ' ').slice(0, 60)}...`);
-          continue;
+      try {
+        if (file.endsWith('.js')) {
+          await require(filePath)(conn);
+        } else {
+          for (const stmt of splitSql(fs.readFileSync(filePath, 'utf8'))) {
+            if (await statementTargetExists(conn, stmt)) continue;
+            await conn.query(stmt);
+          }
         }
-        await conn.query(stmt);
+        await conn.execute('INSERT INTO schema_migrations (version) VALUES (?)', [version]);
+        await conn.commit();
+        newlyApplied.push(version);
+        console.log(`✅ 迁移已应用: ${version}`);
+      } catch (err) {
+        await conn.rollback().catch(() => {});
+        console.error(`❌ 迁移失败: ${version}`, err.message);
+        throw err;
       }
-      await conn.execute('INSERT INTO schema_migrations (version) VALUES (?)', [version]);
-      await conn.commit();
-      newlyApplied.push(version);
-      console.log(`✅ 迁移已应用: ${version}`);
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      conn.release();
-      console.error(`❌ 迁移失败: ${version}`, err.message);
-      throw err;
     }
-    conn.release();
+  } finally {
+    try {
+      await conn.execute("SELECT RELEASE_LOCK(SHA2(CONCAT('auth-migrations:', DATABASE()), 256))");
+      conn.release();
+    } catch {
+      conn.destroy();
+    }
   }
 
   if (newlyApplied.length === 0) {

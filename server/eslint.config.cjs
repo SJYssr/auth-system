@@ -5,7 +5,7 @@ module.exports = [
   { ignores: ['node_modules/', 'client/'] },
   js.configs.recommended,
   {
-    files: ['src/**/*.js', 'test/**/*.js', 'scripts/**/*.js', 'eslint.config.cjs'],
+    files: ['src/**/*.js', 'test/**/*.js', 'scripts/**/*.js', 'migrations/**/*.js', 'eslint.config.cjs'],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'commonjs',

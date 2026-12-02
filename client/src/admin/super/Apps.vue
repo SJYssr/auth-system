@@ -45,11 +45,11 @@
     <!-- 应用列表 -->
     <div class="table-section">
       <div class="toolbar-section">
-        <el-button type="primary" @click="handleAdd">
+        <el-button v-if="appStore.can('app:create')" type="primary" @click="handleAdd">
           <el-icon><Plus /></el-icon>
           新增应用
         </el-button>
-        <el-button type="danger" @click="handleBatchDelete" :disabled="selectedRows.length === 0">
+        <el-button v-if="appStore.can('app:delete')" type="danger" @click="handleBatchDelete" :disabled="selectedRows.length === 0">
           <el-icon><Delete /></el-icon>
           批量删除
         </el-button>
@@ -92,11 +92,11 @@
         <el-table-column label="操作" width="380">
           <template #default="{ row }">
             <el-button-group>
-              <el-button type="primary" size="small" :icon="Edit" @click="handleEdit(row)">编辑</el-button>
+              <el-button v-if="appStore.can('app:update')" type="primary" size="small" :icon="Edit" @click="handleEdit(row)">编辑</el-button>
               <el-button type="warning" size="small" @click="handleAnnouncement(row)">公告</el-button>
               <el-button type="success" size="small" @click="handleVersions(row)">版本</el-button>
               <el-button type="info" size="small" @click="handleDocs(row)">文档</el-button>
-              <el-button type="danger" size="small" :icon="Delete" @click="handleDelete(row)">删除</el-button>
+              <el-button v-if="appStore.can('app:delete')" type="danger" size="small" :icon="Delete" @click="handleDelete(row)">删除</el-button>
             </el-button-group>
           </template>
         </el-table-column>
@@ -192,7 +192,7 @@
       </el-form>
       <template #footer>
         <el-button @click="announceVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleAnnounceSave" :loading="announceSaving">确认保存</el-button>
+        <el-button v-if="appStore.can('app:update')" type="primary" @click="handleAnnounceSave" :loading="announceSaving">确认保存</el-button>
       </template>
     </el-dialog>
 
@@ -220,7 +220,7 @@
       </el-form>
       <template #footer>
         <el-button @click="docsVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleDocsSave" :loading="docsSaving">保存</el-button>
+        <el-button v-if="appStore.can('app:update')" type="primary" @click="handleDocsSave" :loading="docsSaving">保存</el-button>
       </template>
     </el-dialog>
 
@@ -228,6 +228,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 // 导入
 import { formatDateTime } from '@/utils/datetime'
 
@@ -239,6 +240,8 @@ import { Search, Plus, Edit, Delete, Refresh } from '@element-plus/icons-vue'
 import { useBusinessStore } from '@/stores/modules/business'
 import { superAppService, superCategoryService } from '@/utils/service'
 import { useListPage } from '@/composables/useListPage'
+
+const appStore = useAppStore()
 
 const store = useBusinessStore()
 

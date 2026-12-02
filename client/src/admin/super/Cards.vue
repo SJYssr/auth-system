@@ -97,22 +97,22 @@
     <!-- 卡密列表 -->
     <div class="table-section">
       <div class="toolbar-section">
-        <el-button type="primary" @click="handleAdd" :disabled="!searchForm.app_id">
+        <el-button v-if="appStore.can('card:create')" type="primary" @click="handleAdd" :disabled="!searchForm.app_id">
           <el-icon><Plus /></el-icon>
           生成卡密
         </el-button>
-        <el-button type="danger" @click="handleBatchDelete" :disabled="selectedRows.length === 0">
+        <el-button v-if="appStore.can('card:delete')" type="danger" @click="handleBatchDelete" :disabled="selectedRows.length === 0">
           <el-icon><Delete /></el-icon>
           批量删除
         </el-button>
-        <el-button type="warning" @click="handleBatchDisable" :disabled="selectedRows.length === 0">
+        <el-button v-if="appStore.can('card:disable')" type="warning" @click="handleBatchDisable" :disabled="selectedRows.length === 0">
           批量禁用
         </el-button>
-        <el-button type="success" @click="handleBatchEnable" :disabled="selectedRows.length === 0">
+        <el-button v-if="appStore.can('card:disable')" type="success" @click="handleBatchEnable" :disabled="selectedRows.length === 0">
           <el-icon><Check /></el-icon>
           批量解禁
         </el-button>
-        <el-button @click="handleExport">
+        <el-button v-if="appStore.can('card:export')" @click="handleExport">
           <el-icon><Download /></el-icon>
           导出卡密
         </el-button>
@@ -174,9 +174,9 @@
           <template #default="{ row }">
             <el-button-group>
               <el-button size="small" :disabled="!row.is_activated" @click="openDevice(row)">设备</el-button>
-              <el-button type="success" size="small" :disabled="!row.is_activated || row.status !== 'enabled'" @click="openRenewal(row)">续费</el-button>
-              <el-button type="primary" size="small" :icon="Edit" @click="handleEdit(row)">编辑</el-button>
-              <el-button type="danger" size="small" :icon="Delete" @click="handleDelete(row)">删除</el-button>
+              <el-button v-if="appStore.can('card:update')" type="success" size="small" :disabled="!row.is_activated || row.status !== 'enabled'" @click="openRenewal(row)">续费</el-button>
+              <el-button v-if="appStore.can('card:update')" type="primary" size="small" :icon="Edit" @click="handleEdit(row)">编辑</el-button>
+              <el-button v-if="appStore.can('card:delete')" type="danger" size="small" :icon="Delete" @click="handleDelete(row)">删除</el-button>
             </el-button-group>
           </template>
         </el-table-column>
@@ -226,7 +226,7 @@
           <span class="form-hint" v-if="!isEdit">1积分 = {{ pointUnit }}</span>
         </el-form-item>
         <el-form-item label="机器码" prop="mac" v-if="isEdit">
-          <el-input v-model="form.mac" placeholder="机器码（可选）" :disabled="!!form.is_activated" />
+          <el-input v-model="form.mac" placeholder="机器码（可选）" :disabled="!!form.is_activated || !appStore.can('card:unbind')" />
           <span class="form-hint" v-if="form.is_activated">请通过列表中的“设备”操作办理换绑。</span>
         </el-form-item>
         <el-form-item label="已登陆次数" prop="login_count" v-if="isEdit">
@@ -255,7 +255,7 @@
           <el-input v-model="form.card_remark" type="textarea" :rows="2" maxlength="200" show-word-limit placeholder="卡密备注信息（可选）" />
         </el-form-item>
         <el-form-item label="状态" prop="status" v-if="isEdit">
-          <el-select v-model="form.status" placeholder="请选择状态" style="width: 100%;">
+          <el-select v-model="form.status" :disabled="!appStore.can('card:disable')" placeholder="请选择状态" style="width: 100%;">
             <el-option label="启用" value="enabled" />
             <el-option label="禁用" value="disabled" />
           </el-select>
@@ -309,7 +309,7 @@
       </el-table>
       <template #footer>
         <el-button :disabled="deviceLoading" @click="deviceVisible = false">取消</el-button>
-        <el-button type="primary" :loading="deviceLoading" :disabled="!deviceForm.old_device_id" @click="submitDevice">{{ deviceForm.mode === 'unbind' ? '确认解绑' : '确认换绑' }}</el-button>
+        <el-button v-if="appStore.can('card:unbind')" type="primary" :loading="deviceLoading" :disabled="!deviceForm.old_device_id" @click="submitDevice">{{ deviceForm.mode === 'unbind' ? '确认解绑' : '确认换绑' }}</el-button>
       </template>
     </el-dialog>
 
@@ -328,6 +328,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime, parseDateTime } from '@/utils/datetime'
 
 import { ref, reactive, computed, onMounted } from 'vue'
@@ -339,6 +340,8 @@ import { useListPage } from '@/composables/useListPage'
 import { superCardService } from '@/utils/service'
 
 // 统一时间格式：2026年11月08日 19:20:04（见 utils/datetime.js）
+const appStore = useAppStore()
+
 const formatTime = formatDateTime
 
 const router = useRouter()
@@ -531,6 +534,8 @@ const handleAdd = () => {
   drawerVisible.value = true
 }
 
+let originalCardFields = {}
+
 const handleEdit = (row) => {
   form.value = {
     id: row.id,
@@ -552,6 +557,7 @@ const handleEdit = (row) => {
     card_remark: row.card_remark || '',
     status: row.status || 'enabled'
   }
+  originalCardFields = { ...form.value }
   drawerVisible.value = true
 }
 
@@ -562,7 +568,11 @@ const handleSubmit = async () => {
     saveLoading.value = true
     if (form.value.id) {
       // 编辑：走单卡更新
-      const response = await store.saveCard(form.value)
+      const updates = { id: form.value.id }
+      for (const key of ['card_type', 'price', 'points', 'mac', 'expires_at', 'card_remark', 'status']) {
+        if (form.value[key] !== originalCardFields[key]) updates[key] = form.value[key]
+      }
+      const response = await store.saveCard(updates)
       ElMessage.success(response.message || '更新成功')
     } else {
       // 生成：走批量接口（count 控制数量，card_prefix 为卡头）

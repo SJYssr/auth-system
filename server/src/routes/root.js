@@ -7,6 +7,7 @@ const express = require('express');
 const router = express.Router();
 const appService = require('../services/appService');
 const clientAuthService = require('../services/clientAuthService');
+const { recordLogin } = require('../utils/observability');
 
 // softid 格式校验：18位字母数字
 const SOFTID_RE = /^[A-Za-z0-9]{18}$/;
@@ -51,6 +52,7 @@ router.post('/version', async (req, res) => {
 
 /** 卡密登录 */
 router.post('/login', async (req, res) => {
+  let authenticated = false;
   try {
     const { Softid, Card, Mac, Version } = req.body;
     if (!validText(Card, 128) || !validText(Mac, 128) || (Version !== undefined && !validText(Version, 64))) return res.json({ errcode: '-1001' });
@@ -59,9 +61,12 @@ router.post('/login', async (req, res) => {
     // 避免直接信任可伪造的 x-forwarded-for 头首项
     const ip = (req.ip || '').replace(/^::ffff:/, '');
     const { token, license } = await clientAuthService.cardLogin(Softid, Card, Mac, Version, ip);
+    authenticated = true;
     res.json({ token, license });
   } catch (err) {
     res.json({ errcode: clientError(err) });
+  } finally {
+    recordLogin(authenticated);
   }
 });
 

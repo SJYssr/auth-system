@@ -48,6 +48,7 @@ const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
       'INSERT INTO admins (username, email, password, is_superuser, status, token) VALUES (?, ?, ?, 0, ?, ?)',
       [NAME_NORMAL, 'e2e-normal@example.com', bcrypt.hashSync('E2eTest@2026', 10), 'enabled', sha256(UI_TOKEN_NORMAL)]
     );
+    await conn.execute("INSERT INTO admin_roles (admin_id, role_id) SELECT ?, id FROM roles WHERE name = 'publisher'", [r.insertId]);
     await seedSession(r.insertId, UI_TOKEN_NORMAL);
     console.log('seeded normal admin', NAME_NORMAL);
   } else if (mode === 'delete') {

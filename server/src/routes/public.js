@@ -13,6 +13,7 @@ const apiManageService = require('../services/apiManageService');
 const errorCodeService = require('../services/errorCodeService');
 const logService = require('../services/logService');
 const { success, error } = require('../utils/response');
+const { recordLogin } = require('../utils/observability');
 
 /** 获取初始化数据 */
 router.get('/init', async (req, res) => {
@@ -41,6 +42,7 @@ router.get('/captcha', async (req, res) => {
 
 /** 管理员登录 */
 router.post('/login', async (req, res) => {
+  let authenticated = false;
   try {
     const { username, password, captcha_key, captcha_code } = req.body;
     if (!username || !password) return res.json(error('请输入用户名和密码'));
@@ -57,6 +59,7 @@ router.post('/login', async (req, res) => {
     }
 
     const result = await authService.login(username, password, req.ip, req.headers['user-agent']);
+    authenticated = true;
 
     // 记录登录日志
     await logService.log({
@@ -81,6 +84,8 @@ router.post('/login', async (req, res) => {
       console.error('登录异常:', err.message);
     }
     res.json(error(message));
+  } finally {
+    recordLogin(authenticated);
   }
 });
 

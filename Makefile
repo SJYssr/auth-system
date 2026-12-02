@@ -7,7 +7,7 @@ help:
 	@echo "test   - 运行 API 测试套件（需服务运行中，E2E_BASE 可覆盖地址）"
 	@echo "lint   - 后端 ESLint 检查"
 	@echo "unit   - 后端单元测试（纯函数，无需数据库）"
-	@echo "up     - Docker 一键部署（.env 可选，默认端口 3000）"
+	@echo "up     - Docker 部署（先配置 .env 中的凭据和密钥，默认本机端口 3000）"
 	@echo "down   - 停止并移除 Docker 栈（数据卷保留，-v 连同删除）"
 	@echo "seed   - 导入 schema 到 compose 数据库（幂等）"
 
@@ -34,7 +34,7 @@ down:
 	docker compose down
 
 seed:
-	docker exec -i auth-system-db-1 mysql -uauth_admin -p$$(grep '^DB_PASSWORD=' .env 2>/dev/null | cut -d= -f2) $(shell grep '^DB_NAME=' .env 2>/dev/null | cut -d= -f2) < server/schema.sql
+	docker compose exec -T db sh -c 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE" < /docker-entrypoint-initdb.d/01-schema.sql'
 
 clean:
 	rm -rf client/dist

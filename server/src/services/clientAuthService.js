@@ -10,6 +10,7 @@ const webhookService = require('./webhookService');
 const cardCrypto = require('../utils/cardCrypto');
 const offlineAuthService = require('./offlineAuthService');
 const licenseService = require('./licenseService');
+const { recordCardActivation } = require('../utils/observability');
 
 /** 生成16位加密安全随机Token */
 function generateToken() {
@@ -122,7 +123,7 @@ async function cardLogin(softid, card, mac, version, ip) {
         'WHERE id = ?',
         [mac, ip, hashCardToken(token), now, expiresAt, now, ip, cardData.id]
       );
-      activatedPayload = { app_id: app.id, card, mac, ip, expires_at: expiresAt };
+      activatedPayload = { app_id: app.id, card_id: cardData.id, mac, ip, expires_at: expiresAt };
     } else {
       // 再次登录
       // token 或过期时间任一缺失都视为「当前无有效会话」（登出后二者被置 NULL，
@@ -185,6 +186,7 @@ async function cardLogin(softid, card, mac, version, ip) {
 
     await conn.commit();
     if (activatedPayload) {
+      recordCardActivation();
       webhookService.emit('card.activated', activatedPayload);
     }
 

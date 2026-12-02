@@ -2,7 +2,7 @@
 
 ## 环境要求
 
-- Node.js ≥ 18（内置 fetch，e2e 测试依赖）
+- Node.js 24 LTS（内置 fetch，e2e 测试依赖）
 - MySQL ≥ 8.0（或直接用仓库提供的 docker-compose 起测试库）
 - Docker（可选，用于一键环境与集成验证）
 
@@ -15,7 +15,9 @@ cd server  && npm ci && npm run dev  # --watch 热重载，默认 3000
 cd client  && npm ci && npm run dev  # Vite 5173，/api 代理到 3000
 
 # 方式二：全套 Docker（含数据库，schema 自动导入）
-cp .env.docker.example .env && docker compose up -d --build
+cp .env.docker.example .env
+# 填写数据库密码、初始管理员、CARD_PEPPER 和 LICENSE_SIGNING_KEY。
+docker compose up -d --build
 ```
 
 数据库结构见 `server/schema.sql`。首次管理员使用 `INITIAL_ADMIN_*` 环境变量创建，没有默认管理员。启动自动运行 `server/migrations/` 中未应用的迁移，升级前先备份。

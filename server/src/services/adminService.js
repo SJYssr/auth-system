@@ -3,6 +3,7 @@
  */
 const pool = require('../config/db');
 const bcrypt = require('bcryptjs');
+const adminSessionService = require('./adminSessionService');
 const { effectiveLimit } = require('../utils/quota');
 
 /** 新建普通管理员的默认配额 */
@@ -28,7 +29,22 @@ async function changePassword(adminId, oldPassword, newPassword) {
   }
   if (!match) throw new Error('旧密码不正确');
   const hash = await bcrypt.hash(newPassword, 10);
-  await pool.execute('UPDATE admins SET password = ?, token = NULL WHERE id = ?', [hash, adminId]);
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [result] = await conn.execute(
+      'UPDATE admins SET password = ?, token = NULL WHERE id = ? AND BINARY password = ?',
+      [hash, adminId, stored]
+    );
+    if (result.affectedRows !== 1) throw new Error('旧密码不正确');
+    await adminSessionService.revokeAllSessions(adminId, null, conn);
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
 }
 
 /**
@@ -55,7 +71,7 @@ async function getEffectiveLimit(adminId, type, conn = pool) {
 }
 
 /** 管理员列表（不含密码/token，附带已用配额 + 有效额度 + 套餐数） */
-async function getList() {
+async function getList(adminId = null) {
   const [rows] = await pool.execute(
     `SELECT a.id, a.username, a.email, a.is_superuser, a.status, a.last_login, a.expires_at,
       a.max_apps, a.max_card_activations, a.created_at,
@@ -67,7 +83,8 @@ async function getList() {
         AND p.effective_at <= NOW() AND (p.expires_at IS NULL OR p.expires_at > NOW())), 0) AS activations_plan_delta,
       (SELECT COUNT(*) FROM admin_plans p WHERE p.admin_id = a.id
         AND p.effective_at <= NOW() AND (p.expires_at IS NULL OR p.expires_at > NOW())) AS active_plans_count
-     FROM admins a ORDER BY a.id`
+     FROM admins a ${adminId === null ? '' : 'WHERE a.id = ?'} ORDER BY a.id`,
+    adminId === null ? [] : [adminId]
   );
   rows.forEach(r => {
     r.effective_max_apps = r.max_apps === -1 ? -1 : effectiveLimit(r.max_apps, r.apps_plan_delta);
@@ -78,17 +95,51 @@ async function getList() {
 
 /** 创建管理员（仅超管调用；普通管理员默认 2 应用 / 5 激活） */
 async function create({ username, email, password, is_superuser, expires_at, max_apps, max_card_activations }) {
+  if (is_superuser !== undefined && ![true, false, 1, 0, '1', '0', 'true', 'false'].includes(is_superuser)) {
+    throw new Error('管理员类型无效');
+  }
+  const isSuperuser = [true, 1, '1', 'true'].includes(is_superuser);
   const quotaApps = parseQuota(max_apps, '软件上限');
   const quotaCards = parseQuota(max_card_activations, '激活上限');
   const hash = await bcrypt.hash(password, 10);
-  const [result] = await pool.execute(
-    'INSERT INTO admins (username, email, password, is_superuser, status, expires_at, max_apps, max_card_activations) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [username, email, hash, is_superuser ? 1 : 0, 'enabled',
-     expires_at || null,
-     is_superuser ? -1 : (quotaApps !== null ? quotaApps : DEFAULT_MAX_APPS),
-     is_superuser ? -1 : (quotaCards !== null ? quotaCards : DEFAULT_MAX_CARD_ACTIVATIONS)]
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [result] = await conn.execute(
+      'INSERT INTO admins (username, email, password, is_superuser, status, expires_at, max_apps, max_card_activations) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [username, email, hash, isSuperuser ? 1 : 0, 'enabled',
+       expires_at || null,
+       isSuperuser ? -1 : (quotaApps !== null ? quotaApps : DEFAULT_MAX_APPS),
+       isSuperuser ? -1 : (quotaCards !== null ? quotaCards : DEFAULT_MAX_CARD_ACTIVATIONS)]
+    );
+    if (!isSuperuser) {
+      const [assigned] = await conn.execute(
+        "INSERT INTO admin_roles (admin_id, role_id) SELECT ?, id FROM roles WHERE name = 'publisher'",
+        [result.insertId]
+      );
+      if (assigned.affectedRows !== 1) throw new Error('缺少发行商角色');
+    }
+    await conn.commit();
+    return { id: result.insertId };
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+// 删除和禁用采用同一锁顺序，确保相互操作的超管中至少保留一个启用账户。
+async function lockAdminChange(conn, targetId, operatorId, action) {
+  const [activeSuperusers] = await conn.execute(
+    "SELECT id FROM admins WHERE is_superuser = 1 AND status = 'enabled' ORDER BY id FOR UPDATE"
   );
-  return { id: result.insertId };
+  if (!activeSuperusers.some(row => row.id === operatorId)) throw new Error('操作账号已失效');
+  if (action !== '启用' && activeSuperusers.length === 1 && activeSuperusers[0].id === targetId) {
+    throw new Error(`不能${action}最后一个超级管理员`);
+  }
+  const [rows] = await conn.execute('SELECT id FROM admins WHERE id = ? FOR UPDATE', [targetId]);
+  if (!rows.length) throw new Error('管理员不存在');
 }
 
 /** 删除管理员（仅超管调用）：不可删自己；不可删最后一个启用状态的超管。
@@ -96,17 +147,10 @@ async function create({ username, email, password, is_superuser, expires_at, max
  *  「所有普管都看不到、配额校验也跳过」的数据死区；其额度套餐一并删除。 */
 async function remove(targetId, operatorId) {
   if (targetId === operatorId) throw new Error('不能删除自己的账号');
-  const [rows] = await pool.execute('SELECT id, is_superuser, status FROM admins WHERE id = ?', [targetId]);
-  if (rows.length === 0) throw new Error('管理员不存在');
-  if (rows[0].is_superuser === 1) {
-    const [cnt] = await pool.execute(
-      "SELECT COUNT(*) as n FROM admins WHERE is_superuser = 1 AND status = 'enabled'"
-    );
-    if (cnt[0].n <= 1) throw new Error('不能删除最后一个超级管理员');
-  }
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    await lockAdminChange(conn, targetId, operatorId, '删除');
     await conn.execute('UPDATE apps SET owner_id = ? WHERE owner_id = ?', [operatorId, targetId]);
     await conn.execute('UPDATE cards SET owner_id = ? WHERE owner_id = ?', [operatorId, targetId]);
     await conn.execute('DELETE FROM admin_plans WHERE admin_id = ?', [targetId]);
@@ -124,16 +168,19 @@ async function remove(targetId, operatorId) {
 async function setStatus(targetId, status, operatorId) {
   if (!['enabled', 'disabled'].includes(status)) throw new Error('状态不合法');
   if (targetId === operatorId && status === 'disabled') throw new Error('不能禁用自己的账号');
-  if (status === 'disabled') {
-    const [rows] = await pool.execute('SELECT is_superuser FROM admins WHERE id = ?', [targetId]);
-    if (rows[0] && rows[0].is_superuser === 1) {
-      const [cnt] = await pool.execute(
-        "SELECT COUNT(*) as n FROM admins WHERE is_superuser = 1 AND status = 'enabled'"
-      );
-      if (cnt[0].n <= 1) throw new Error('不能禁用最后一个超级管理员');
-    }
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await lockAdminChange(conn, targetId, operatorId, status === 'enabled' ? '启用' : '禁用');
+    await conn.execute('UPDATE admins SET status = ? WHERE id = ?', [status, targetId]);
+    if (status === 'disabled') await adminSessionService.revokeAllSessions(targetId, null, conn);
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
   }
-  await pool.execute('UPDATE admins SET status = ? WHERE id = ?', [status, targetId]);
 }
 
 /** 更新管理员基础配额限制（仅超管调用） */

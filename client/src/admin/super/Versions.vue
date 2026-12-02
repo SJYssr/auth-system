@@ -44,7 +44,7 @@
     <!-- 版本列表 -->
     <div class="table-section">
       <div class="toolbar-section">
-        <el-button type="primary" @click="handleAdd" :disabled="!searchForm.app_id">
+        <el-button v-if="appStore.can('version:manage')" type="primary" @click="handleAdd" :disabled="!searchForm.app_id">
           <el-icon><Plus /></el-icon>
           新增版本
         </el-button>
@@ -75,10 +75,10 @@
         <el-table-column label="操作" width="160">
           <template #default="{ row }">
             <el-button-group>
-              <el-button type="primary" size="small" :icon="Edit" @click="handleEdit(row)">
+              <el-button v-if="appStore.can('version:manage')" type="primary" size="small" :icon="Edit" @click="handleEdit(row)">
                 编辑
               </el-button>
-              <el-button type="danger" size="small" :icon="Delete" @click="handleDelete(row)">
+              <el-button v-if="appStore.can('version:manage')" type="danger" size="small" :icon="Delete" @click="handleDelete(row)">
                 删除
               </el-button>
             </el-button-group>
@@ -140,6 +140,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime } from '@/utils/datetime'
 
 import { ref, reactive, computed, onMounted } from 'vue'
@@ -148,6 +149,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Plus, Edit, Delete, Refresh, ArrowLeft } from '@element-plus/icons-vue'
 import { useBusinessStore } from '@/stores/modules/business'
 import { useListPage } from '@/composables/useListPage'
+
+const appStore = useAppStore()
 
 const router = useRouter()
 const route = useRoute()

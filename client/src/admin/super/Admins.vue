@@ -2,7 +2,7 @@
   <el-main>
     <div class="table-section">
       <div class="toolbar-section">
-        <el-button type="primary" @click="handleAdd"><el-icon><Plus /></el-icon>新增管理员</el-button>
+        <el-button v-if="appStore.initializeInfo.login_status?.user?.is_superuser" type="primary" @click="handleAdd"><el-icon><Plus /></el-icon>新增管理员</el-button>
         <span class="readonly-hint">超级管理员可管理管理员账户、配额限制与额度套餐；普通管理员默认 2 应用 / 5 激活</span>
       </div>
       <el-table :data="list" v-loading="loading">
@@ -53,7 +53,7 @@
         <el-table-column label="最后登录" width="210">
           <template #default="{ row }">{{ formatTime(row.last_login) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="450" fixed="right">
+        <el-table-column v-if="appStore.initializeInfo.login_status?.user?.is_superuser" label="操作" width="450" fixed="right">
           <template #default="{ row }">
             <el-button-group>
               <el-button type="primary" size="small" @click="handleEditLimits(row)"
@@ -281,6 +281,7 @@
 </template>
 
 <script setup>
+import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime, parseDateTime } from '@/utils/datetime'
 
 import { ref, reactive, onMounted } from 'vue'
@@ -289,6 +290,8 @@ import { Plus, Delete } from '@element-plus/icons-vue'
 import { superAdminService, publicInitService } from '@/utils/service'
 
 // 统一时间格式：2026年11月08日 19:20:04（见 utils/datetime.js）
+const appStore = useAppStore()
+
 const formatTime = formatDateTime
 
 const list = ref([])

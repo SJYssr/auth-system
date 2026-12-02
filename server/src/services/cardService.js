@@ -75,11 +75,6 @@ const CARD_FIELDS = 'c.id, c.app_id, c.card_ciphertext, c.card, c.card_suffix, c
   'c.is_activated, c.activated_at, c.expires_at, c.mac, c.login_count, c.activation_ip, ' +
   'c.last_login_time, c.last_login_ip, c.version, c.owner_id, c.created_at, c.updated_at';
 
-/** 单值解密（容错：密文损坏或 Pepper 轮换时返回 null） */
-function safeDecrypt(ciphertext) {
-  try { return cardCrypto.decryptCard(ciphertext); } catch (err) { return null; }
-}
-
 /** 把密文列解密为 card 字段下发，并剔除密文（前端不需要，也不该拿到密文）
  *  兼容历史数据：迁移前生成、card_ciphertext 为空的行回落到已废弃的明文列，
  *  否则列表里这些卡密的号码会整列空白。 */
@@ -174,7 +169,7 @@ async function update(id, data, operator) {
     }
     if (data.status !== undefined && data.status !== card.status) event = {
       name: data.status === 'disabled' ? 'card.disabled' : 'card.enabled',
-      payload: { app_id: card.app_id, card: safeDecrypt(card.card_ciphertext), status: data.status }
+      payload: { app_id: card.app_id, card_id: card.id, status: data.status }
     };
     await conn.commit();
   } catch (err) { await conn.rollback().catch(() => {}); throw err; }
@@ -215,7 +210,7 @@ async function listSessions(filters = {}, page = 1, pageSize = 20) {
 /** 踢下线（远程 kill switch）：清空会话使该卡密 token 立即失效。
  *  返回 false 表示会话已不存在或无权操作；成功返回 true。 */
 async function kickSession(id, operator = { is_superuser: false, id: null }) {
-  const [rows] = await pool.execute('SELECT id, card_ciphertext, owner_id, token FROM cards WHERE id = ?', [id]);
+  const [rows] = await pool.execute('SELECT owner_id, token FROM cards WHERE id = ?', [id]);
   if (rows.length === 0) return { ok: false, reason: 'not_found' };
   const card = rows[0];
   if (!operator.is_superuser && Number(card.owner_id) !== Number(operator.id)) {
@@ -223,7 +218,7 @@ async function kickSession(id, operator = { is_superuser: false, id: null }) {
   }
   if (!card.token) return { ok: false, reason: 'no_session' };
   await pool.execute('UPDATE cards SET token = NULL, token_expires_at = NULL WHERE id = ?', [id]);
-  return { ok: true, card: safeDecrypt(card.card_ciphertext) };
+  return { ok: true };
 }
 
 /** 删除卡密（删除后推送 card.deleted） */
@@ -239,7 +234,7 @@ async function remove(id, operator) {
     await conn.execute('DELETE FROM cards WHERE id = ?', [id]);
     await conn.commit();
   } finally { await conn.rollback().catch(() => {}); conn.release(); }
-  if (card) webhookService.emit('card.deleted', { app_id: card.app_id, card: safeDecrypt(card.card_ciphertext) });
+  if (card) webhookService.emit('card.deleted', { app_id: card.app_id, card_id: card.id });
 }
 
 module.exports = { createCards, getList, getById, update, remove, generateCardCode, listSessions, kickSession };

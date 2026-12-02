@@ -3,12 +3,12 @@ node_modules
 client/dist
 .git
 .github
-docs
+docs/*
+!docs/openapi.json
 architecture
 e2e-test
-.env
-.env.*
-!.env.docker.example
+**/.env
+**/.env.*
 *.log
 .DS_Store
 *.md

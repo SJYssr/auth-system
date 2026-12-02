@@ -4,6 +4,7 @@
 const pool = require('../config/db');
 const crypto = require('crypto');
 const cardService = require('./cardService');
+const { hashCard } = require('../utils/cardCrypto');
 
 /** 生成订单号（20 位） */
 function generateOrderNo() {
@@ -105,7 +106,7 @@ async function fulfillOrder(orderId, payMethod, transactionId, operator) {
 
     // 关联卡密到订单
     for (const cardCode of cards) {
-      const [cardRows] = await conn.execute('SELECT id FROM cards WHERE card = ? AND app_id = ?', [cardCode, order.app_id]);
+      const [cardRows] = await conn.execute('SELECT id FROM cards WHERE app_id = ? AND card_hash = ?', [order.app_id, hashCard(cardCode)]);
       if (cardRows.length !== 1) throw new Error('发卡关联失败');
       await conn.execute('INSERT INTO order_cards (order_id, card_id) VALUES (?, ?)', [orderId, cardRows[0].id]);
     }

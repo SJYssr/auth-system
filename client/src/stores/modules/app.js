@@ -8,6 +8,11 @@ export const useAppStore = defineStore('app', () => {
   const isCollapse = ref(false)
   const initializeInfo = ref({})
 
+  const can = (code) => {
+    const user = initializeInfo.value.login_status?.user
+    return Boolean(user?.is_superuser || user?.permissions?.includes(code))
+  }
+
   const handleAsync = async (operation) => {
     try {
       return await operation()
@@ -48,6 +53,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   return {
+    can,
     isCollapse,
     initializeInfo,
     initialize,
