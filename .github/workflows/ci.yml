@@ -45,8 +45,9 @@ jobs:
           MYSQL_ROOT_PASSWORD: e2e_test_root
         ports:
           - 3306:3306
+        # The temporary init server accepts socket connections before TCP is ready.
         options: >-
-          --health-cmd="mysqladmin ping -uroot -pe2e_test_root"
+          --health-cmd="mysql --protocol=TCP -h127.0.0.1 -uroot -pe2e_test_root -e 'SELECT 1'"
           --health-interval=5s
           --health-timeout=3s
           --health-retries=30
@@ -110,8 +111,9 @@ jobs:
           MYSQL_ROOT_PASSWORD: e2e_test_root
         ports:
           - 3306:3306
+        # The temporary init server accepts socket connections before TCP is ready.
         options: >-
-          --health-cmd="mysqladmin ping -uroot -pe2e_test_root"
+          --health-cmd="mysql --protocol=TCP -h127.0.0.1 -uroot -pe2e_test_root -e 'SELECT 1'"
           --health-interval=5s
           --health-timeout=3s
           --health-retries=30

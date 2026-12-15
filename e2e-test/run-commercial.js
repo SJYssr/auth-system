@@ -32,7 +32,7 @@ async function portForTests() {
   created=true;
   for (let i=0;i<60;i++) {
     try {
-      docker(['exec',name,'sh','-c','MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SELECT 1"']);
+      docker(['exec',name,'sh','-c','MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h127.0.0.1 -uroot -e "SELECT 1"']);
       return Number(docker(['port',name,'3306/tcp']).split(':').pop());
     } catch { await delay(1000); }
   }
