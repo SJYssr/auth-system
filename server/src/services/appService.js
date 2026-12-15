@@ -73,7 +73,10 @@ async function getPurchaseUrl(softid) {
 /** 公开接口字段白名单：前台列表/详情只暴露这些列，不回 SELECT * */
 const PUBLIC_APP_FIELDS = 'a.id, a.app_name, a.description, a.icon_url, a.version, a.version_name, ' +
   'a.developer, a.is_free, a.download_url, a.usage_guide, a.purchase_url, a.announcement, a.status, ' +
-  'a.category_id, c.name AS category_name, a.created_at';
+  'a.category_id, c.name AS category_name, a.created_at, ' +
+  "EXISTS(SELECT 1 FROM products p JOIN license_plans l ON l.id=p.plan_id AND l.app_id=p.app_id LEFT JOIN admins u ON u.id=a.owner_id " +
+  "WHERE p.app_id=a.id AND p.published=1 AND p.status='active' AND l.status='enabled' " +
+  "AND (a.owner_id IS NULL OR (u.status='enabled' AND (u.is_superuser=1 OR u.expires_at IS NULL OR u.expires_at>NOW())))) AS has_store";
 
 const PUBLIC_APP_FROM = ' FROM apps a LEFT JOIN categories c ON a.category_id = c.id';
 
@@ -150,8 +153,8 @@ async function getList(page = 1, pageSize = 20, filters = {}) {
   const offset = (page - 1) * pageSize;
   const [rows] = await pool.execute(
     'SELECT a.*, c.name AS category_name, ' +
-    'COALESCE((SELECT COUNT(*) FROM cards c2 WHERE c2.app_id = a.id), 0) as total_cards, ' +
-    'COALESCE((SELECT COUNT(*) FROM cards c2 WHERE c2.app_id = a.id AND c2.is_activated = 1), 0) as activated_cards ' +
+    'COALESCE((SELECT COUNT(*) FROM cards c2 WHERE c2.app_id = a.id AND c2.retired_at IS NULL), 0) as total_cards, ' +
+    'COALESCE((SELECT COUNT(*) FROM cards c2 WHERE c2.app_id = a.id AND c2.retired_at IS NULL AND c2.is_activated = 1), 0) as activated_cards ' +
     `FROM apps a LEFT JOIN categories c ON a.category_id = c.id${whereSql} ORDER BY a.created_at DESC LIMIT ? OFFSET ?`,
     [...values, String(pageSize), String(offset)]
   );

@@ -136,13 +136,17 @@ const APP_NAME = 'E2E测试应用' + Date.now() % 10000;
       await page.waitForTimeout(1800);
       // 生成结果弹窗
       const rdlg = page.locator('.el-dialog:has-text("成功生成")');
-      const genOk = await rdlg.count() > 0;
-      record('卡密生成成功弹窗', genOk, genOk ? (await rdlg.innerText().catch(() => '')).slice(0, 60).replace(/\n/g, ' ') : '未出现结果弹窗');
-      await page.screenshot({ path: 'shots/11-cards-after-gen.png', fullPage: true });
-      if (genOk) await rdlg.locator('button:has-text("确定")').click();
-      await page.waitForTimeout(800);
+      const codes = ((await rdlg.innerText({timeout:5000}).catch(() => '')) || '').match(/[A-Za-z0-9]{14}/g) || [];
+      record('卡密生成成功弹窗', codes.length===2, '返回数量 '+codes.length);
+      if (await rdlg.isVisible()) await rdlg.locator('button:has-text("确定")').click();
+      await rdlg.waitFor({state:'hidden'});
+      const cells = page.locator('tbody .card-number-tag');
+      await cells.first().waitFor({state:'visible'});
+      const labels = (await cells.allTextContents()).map(v=>v.trim());
       text = await page.locator('tbody').innerText();
-      record('卡密列表出现新卡', /[A-Za-z0-9]{12,}/.test(text), text.slice(0, 80).replace(/\n/g, ' '));
+      record('卡密列表仅显示新卡后四位', codes.length===2 && codes.every(c=>
+        labels.includes('****'+c.slice(-4)) && !text.includes(c)));
+      await page.screenshot({ path: 'shots/11-cards-after-gen.png', fullPage: true });
     } else { record('生成卡密抽屉打开', false, '按钮未找到或仍禁用'); }
 
     // ===== 5. 版本管理 =====

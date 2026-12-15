@@ -65,12 +65,12 @@ async function getOwnApp(req, res, appId) {
 
 /** 业务错误（如配额不足）以普通 Error 抛出，SQL 错误带 code —— 用于把可读信息透出给前端 */
 function isBusinessError(err) {
-  return !!(err && !err.code && err.message);
+  return !!(err?.constructor === Error && !err.code && err.message);
 }
 
 // Listing cards and retrieving reusable card codes are separate privileges.
 function cardForReader(req, card) {
-  const reveal = !req.currentUser.mfa_enabled || (req.query.reveal==='1' && !req.currentUser.needs_step_up);
+  const reveal = req.query.reveal==='1' && !req.currentUser.needs_step_up;
   if (reveal && (req.isSuperuser || req.permissions.has('card:export'))) return card;
   return { ...card, card: card.card_suffix ? `****${card.card_suffix}` : null };
 }
@@ -1333,6 +1333,7 @@ router.put('/rbac/admins/:id/roles', requireSuperuser, async (req, res) => {
 });
 
 /** ===== 订单/产品管理 ===== */
+router.use(require('./commerce').admin);
 
 // 产品列表
 router.get('/products', requirePermission('license:view'), async (req, res) => {
@@ -1395,9 +1396,12 @@ router.post('/orders/:id/fulfill', requirePermission('order:fulfill'), async (re
       action: 'fulfill_order', module: 'orders', target_type: 'order', target_id: parseInt(req.params.id),
       description: `手动确认支付并发卡（${result.cards.length}张）`, ip_address: req.ip
     });
+    if (!req.isSuperuser && !req.permissions.has('card:export')) {
+      return res.json(success({order_no:result.order_no,quantity:result.cards.length}, '发卡成功'));
+    }
     res.json(success(result, '发卡成功'));
   } catch (err) {
-    console.error('发卡:', err.message);
+    if (err.code) console.error('订单发卡失败', err.code);
     res.json(error(isBusinessError(err) ? err.message : '发卡失败'));
   }
 });

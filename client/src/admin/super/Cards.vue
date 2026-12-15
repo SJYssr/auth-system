@@ -112,7 +112,7 @@
           <el-icon><Check /></el-icon>
           批量解禁
         </el-button>
-        <el-button v-if="appStore.can('card:export') && appStore.initializeInfo?.login_status?.user?.mfa_enabled" @click="toggleReveal">
+        <el-button v-if="appStore.can('card:export')" @click="toggleReveal">
           {{ reveal ? '隐藏完整卡号' : '查看完整卡号' }}
         </el-button>
         <el-button v-if="appStore.can('card:export')" @click="handleExport">
@@ -317,7 +317,7 @@
     </el-dialog>
 
     <!-- 生成结果弹窗 -->
-    <el-dialog v-model="resultVisible" title="生成卡密" width="500px">
+    <el-dialog v-model="resultVisible" @close="forgetBatch" destroy-on-close title="生成卡密" width="500px">
       <p style="margin-bottom:12px;font-weight:600;">成功生成 {{ resultCards.length }} 张卡密</p>
       <div style="max-height:300px;overflow-y:auto;background:#f8f9fa;padding:12px;border-radius:6px;font-family:monospace;font-size:13px;line-height:2;">
         <div v-for="(c, i) in resultCards" :key="i">{{ c.card }}</div>
@@ -335,7 +335,8 @@ import { requestId as createRequestId } from '@/utils/requestId'
 import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime, parseDateTime } from '@/utils/datetime'
 
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { csvCell } from '@/utils/commerce'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Plus, Edit, Delete, Refresh, ArrowLeft, Check, Download } from '@element-plus/icons-vue'
@@ -357,16 +358,35 @@ const appId = ref(route.query.app_id ? (parseInt(route.query.app_id) || '') : ''
 const appName = ref('')
 const appOptions = ref([])
 const reveal = ref(false)
+let revealTimer, batchTimer
+const masked = row => row.card_suffix ? '****' + row.card_suffix : ''
+function resetReveal() {
+  clearTimeout(revealTimer)
+  reveal.value = false
+  clearRows()
+  selectedRows.value = []
+}
+function forgetBatch() {
+  clearTimeout(batchTimer)
+  resultCards.value = []
+  resultVisible.value = false
+}
 async function toggleReveal() {
-  reveal.value = !reveal.value
-  tableRows.value = []
+  const show = !reveal.value
+  resetReveal()
+  reveal.value = show
   await fetchData()
-  if (!tableRows.value.length) reveal.value = false
+  if (!show || !reveal.value) return
+  if (!tableRows.value.length) return resetReveal()
+  revealTimer = setTimeout(() => {
+    resetReveal()
+    fetchData()
+  }, 180000)
 }
 
 const {
   rows: tableRows, loading: tableLoading, filters: searchForm, pagination,
-  fetchData, handleSearch: doSearch, handleCurrentChange, handleSizeChange
+  fetchData, clearRows, handleSearch: doSearch, handleCurrentChange, handleSizeChange
 } = useListPage({
   // 页面必须先选应用（生成卡密依赖 app_id），未选时返回空集
   fetcher: (params) => params.app_id ? store.fetchCards({ ...params, reveal: reveal.value ? '1' : undefined }) : { data: [], pagination: { total_records: 0 } },
@@ -395,7 +415,7 @@ const renewal = reactive({ id: null, card: '', expires_at: '', duration_days: 30
 const openRenewal = (row) => {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   const requestId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
-  Object.assign(renewal, { id: row.id, card: row.card, expires_at: row.expires_at, duration_days: 30, remark: '', request_id: requestId })
+  Object.assign(renewal, { id: row.id, card: masked(row), expires_at: row.expires_at, duration_days: 30, remark: '', request_id: requestId })
   renewalVisible.value = true
 }
 const submitRenewal = async () => {
@@ -419,7 +439,7 @@ const deviceHistoryLoading = ref(false)
 const deviceHistory = ref([])
 const deviceForm = reactive({ id: null, card: '', old_device_id: '', new_device_id: '', mode: 'rebind' })
 const openDevice = async (row) => {
-  Object.assign(deviceForm, { id: row.id, card: row.card, old_device_id: row.mac || '', new_device_id: '', mode: 'rebind' })
+  Object.assign(deviceForm, { id: row.id, card: masked(row), old_device_id: row.mac || '', new_device_id: '', mode: 'rebind' })
   deviceHistory.value = []
   deviceVisible.value = true
   deviceHistoryLoading.value = true
@@ -496,6 +516,7 @@ const goBack = () => {
 }
 
 const handleAppChange = async (val) => {
+  resetReveal()
   if (!val) {
     tableRows.value = []
     pagination.value.total_records = 0
@@ -554,7 +575,7 @@ const handleEdit = (row) => {
     is_activated: row.is_activated,
     app_id: row.app_id,
     count: 1,
-    card: row.card || '',
+    card: masked(row),
     card_type: row.card_type || '天卡',
     price: row.price || 0,
     points: row.points || 1,
@@ -600,6 +621,8 @@ const handleSubmit = async () => {
       })
       const list = response.data?.cards || []
       if (list.length > 0) {
+        forgetBatch()
+        batchTimer = setTimeout(forgetBatch, 180000)
         resultCards.value = list
         resultVisible.value = true
       } else {
@@ -711,13 +734,6 @@ const handleCopyCards = () => {
   })
 }
 
-const sanitizeCsvCell = (v) => {
-  const s = String(v)
-  // 防止 CSV 公式注入：以 = + - @ 开头的单元格前加制表符
-  if (/^[=+\-@]/.test(s)) return '"\t' + s.replace(/"/g, '""') + '"'
-  return '"' + s.replace(/"/g, '""') + '"'
-}
-
 const handleExport = async () => {
   if (selectedRows.value.length === 0) {
     ElMessage.warning('请先勾选要导出的卡密')
@@ -743,7 +759,7 @@ const handleExport = async () => {
       r.id, r.card || '', r.app_name || '', r.card_type || '',
       r.points || 0, r.card_remark || '', r.is_activated ? '已激活' : '未激活',
       r.status === 'enabled' ? '启用' : '禁用', formatTime(r.expires_at, ''), formatTime(r.created_at, '')
-    ].map(sanitizeCsvCell).join(','))
+    ].map(csvCell).join(','))
   })
   const blob = new Blob(['﻿' + csv.join('\n')], { type: 'text/csv;charset=utf-8;' })
   const link = document.createElement('a')
@@ -775,6 +791,7 @@ const initData = async () => {
 }
 
 onMounted(initData)
+onUnmounted(() => { resetReveal(); forgetBatch() })
 </script>
 
 <style scoped>

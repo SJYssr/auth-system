@@ -143,6 +143,13 @@
           <el-input v-model.trim="form.min_supported_version" placeholder="留空则使用当前版本，如 1.0.0" />
           <small>客户端须提供 x.y.z 格式的版本号，未提供将拒绝登录。</small>
         </el-form-item>
+        <el-form-item label="使用方式" prop="is_free">
+          <el-radio-group v-model="form.is_free">
+            <el-radio :value="1">免费</el-radio>
+            <el-radio :value="0">付费</el-radio>
+          </el-radio-group>
+          <small>公开授权商品后，产品中心展示授权购买入口。</small>
+        </el-form-item>
         <el-form-item label="开发者" prop="developer">
           <el-input v-model="form.developer" placeholder="请输入开发者名称" />
         </el-form-item>
@@ -357,6 +364,7 @@ const form = ref({
   usage_guide: '',
   purchase_url: '',
   announcement: '',
+  is_free: 1,
   force_update: 0,
   status: 'enabled'
 })
@@ -376,6 +384,7 @@ const handleAdd = () => {
     usage_guide: '',
     purchase_url: '',
     announcement: '',
+    is_free: 1,
     force_update: 0,
     status: 'enabled'
   }
@@ -397,6 +406,7 @@ const handleEdit = (row) => {
     usage_guide: row.usage_guide || '',
     purchase_url: row.purchase_url || '',
     announcement: row.announcement || '',
+    is_free: row.is_free ?? 1,
     force_update: row.force_update || 0,
     status: row.status
   }

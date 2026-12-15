@@ -69,7 +69,7 @@ async function getInitData(token) {
       stats.total_apps = rows.length;
     }
     if (superuser || user.permissions.includes('card:view')) {
-      const [[count]] = await pool.execute('SELECT COUNT(*) AS total FROM cards WHERE 1=1' + ownerScope, owner);
+      const [[count]] = await pool.execute('SELECT COUNT(*) AS total FROM cards WHERE retired_at IS NULL' + ownerScope, owner);
       stats.total_cards = count.total;
     }
   }

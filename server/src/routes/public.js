@@ -4,6 +4,7 @@
  */
 const express = require('express');
 const router = express.Router();
+router.use('/store', require('./commerce').storefront);
 const authService = require('../services/authService');
 const initService = require('../services/initService');
 const captchaService = require('../services/captchaService');

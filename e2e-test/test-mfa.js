@@ -44,6 +44,14 @@ run(async ({http,base})=>{
   assert.equal((await http(path+'&reveal=1',undefined,headers)).status,428);
   assert.equal((await http('/admin/apps',{app_name:crypto.randomUUID()},headers)).status,428);
   assert.equal((await http('/admin/step-up',{password:'wrong'},headers)).success,false);
+  await journal.drain();
+  await pool.query("CREATE TRIGGER block_journal BEFORE INSERT ON security_journal FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture audit outage'");
+  try {
+    assert.equal((await http('/admin/step-up',{password},headers)).status,503);
+    assert.equal((await http(path+'&reveal=1',undefined,headers)).status,503);
+  } finally { await pool.query('DROP TRIGGER block_journal'); }
+  assert.equal((await http(path+'&reveal=1',undefined,headers)).status,428);
+  console.log('PASS | audit failure rolls back session elevation and prevents disclosure');
   assert.equal((await http('/admin/step-up',{password},headers)).success,true);
   assert.equal((await http(path+'&reveal=1',undefined,headers)).data[0].card,card);
   assert.match((await http(path,undefined,headers)).data[0].card,/^\*+/);

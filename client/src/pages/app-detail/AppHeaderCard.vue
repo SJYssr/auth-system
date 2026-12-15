@@ -26,7 +26,7 @@
             <span v-else class="price-paid">付费应用</span>
           </div>
           <div class="price-note" v-if="!isAppFree(app)">
-            一次购买，永久使用
+            有效期和续费条件以所选方案为准
           </div>
         </div>
       </div>
@@ -38,9 +38,9 @@
           :href="downloadUrl"
           target="_blank"
           rel="noopener noreferrer"
-        >免费使用 / 下载</a>
+        >{{ isAppFree(app) ? '免费使用 / 下载' : '下载应用' }}</a>
         <a
-          v-if="purchaseUrl && !isAppFree(app)"
+          v-if="purchaseUrl && !isAppFree(app) && !app.has_store"
           class="action-primary"
           :href="purchaseUrl"
           target="_blank"
@@ -53,7 +53,8 @@
           target="_blank"
           rel="noopener noreferrer"
         >查看使用说明</a>
-        <div v-if="!hasActions" class="no-action">
+        <button v-if="app.has_store" type="button" class="action-primary" @click="chooseOffer">选择授权方案</button>
+        <div v-if="!hasActions && !app.has_store" class="no-action">
           暂无在线购买/下载入口，请联系开发者获取授权卡密
         </div>
       </div>
@@ -71,7 +72,7 @@ const props = defineProps({
 // apps表没有price字段，用is_free判断
 const isAppFree = (app) => {
   if (!app) return false
-  return app.is_free == 1 || app.is_free === true
+  return !app.has_store && (app.is_free == 1 || app.is_free === true)
 }
 
 // 外链协议白名单：管理员填写的 URL 只允许 http(s) 或站内相对路径，拦截 javascript: 等注入
@@ -79,6 +80,8 @@ const safeExternalUrl = (u) => {
   const s = String(u || '').trim()
   return (/^https?:\/\//i.test(s) || s.startsWith('/')) ? s : ''
 }
+
+const chooseOffer = () => document.getElementById('store-offers')?.scrollIntoView({ block: 'center' })
 
 // 可用的操作入口
 const downloadUrl = computed(() => safeExternalUrl(props.app?.download_url))

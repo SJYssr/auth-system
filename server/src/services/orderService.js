@@ -18,8 +18,16 @@ async function getProducts(filters = {}, page = 1, pageSize = 20) {
   if (filters.owner_id !== undefined) { conds.push('a.owner_id=?'); values.push(filters.owner_id); }
   const from = ' FROM products p JOIN apps a ON a.id=p.app_id LEFT JOIN license_plans l ON l.id=p.plan_id WHERE ' + conds.join(' AND ');
   const [rows] = await pool.execute(
-    'SELECT p.*,a.app_name,l.name AS plan_name,l.status AS plan_status,' + held + ' AS reserved_count' +
+    'SELECT p.*,a.app_name,l.name AS plan_name,l.status AS plan_status,l.app_id AS plan_app_id,' +
+    'l.duration_type,l.duration_value,l.concurrent_limit,l.device_limit,l.offline_days,l.features,l.renewable,l.transfer_limit,' +
+    held + ' AS reserved_count' +
     from + ' ORDER BY p.sort_order,p.id DESC LIMIT ? OFFSET ?', [...values,String(pageSize),String((page-1)*pageSize)]);
+  for (const row of rows) {
+    try {
+      const terms = sales.snapshot(row,{ ...row, id:row.plan_id, name:row.plan_name, app_id:row.plan_app_id, status:row.plan_status });
+      row.quote = sales.digest(terms);
+    } catch { row.quote = null; }
+  }
   const [[{total}]] = await pool.execute('SELECT COUNT(*) AS total' + from,values);
   return { rows, pagination: { page, pageSize, total } };
 }
@@ -52,6 +60,8 @@ async function createOrder(input, operator = null) {
       return receipt(prior,true);
     }
     if (product.status !== 'active' || app?.status !== 'enabled') throw new Error('商品或应用已下架');
+    if (!operator && (!product.published || !product.contact || !product.refund_policy || !input.quote)) throw new Error('请刷新商品页面后再购买');
+    if (!sales.cents(product.price)) throw new Error('商品尚未定价');
     const [[plan]] = await conn.execute('SELECT * FROM license_plans WHERE id=? FOR UPDATE',[product.plan_id]);
     const terms = sales.snapshot(product,plan);
     if (input.quote !== undefined && input.quote !== sales.digest(terms)) throw new Error('商品或方案已变更，请刷新确认');
@@ -120,7 +130,7 @@ async function fulfillOrder(orderId, payMethod, transactionId, operator, amount)
 }
 
 const projection = "o.id,o.order_no,o.product_id,o.app_id,o.plan_id,o.quantity,o.amount,o.status,o.pay_method,o.pay_transaction_id," +
-  "o.customer_email,o.created_at,o.paid_at,o.fulfilled_at,o.reserved_until,o.policy_snapshot,o.created_by," +
+  "o.customer_email,o.created_at,o.paid_at,o.fulfilled_at,o.reserved_until,o.policy_snapshot,o.created_by,o.refunded_at,o.cancelled_at,o.cancellation_reason," +
   "IF(o.status='pending' AND o.reserved_until<=NOW(),'expired',o.status) AS effective_status," +
   "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(o.policy_snapshot,'$.product_name')),p.name) AS product_name,a.app_name";
 const sources = ' FROM orders o JOIN products p ON p.id=o.product_id JOIN apps a ON a.id=o.app_id';
@@ -144,12 +154,18 @@ async function getById(orderId) {
   const [[order]] = await pool.execute('SELECT '+projection+sources+' WHERE o.id=?',[orderId]);
   if (!order) return null;
   [order.cards] = await connCards(pool,orderId);
+  [order.replacements] = await pool.execute(
+    'SELECT previous_id,replacement_id,operator_id,reason,created_at FROM order_replacements WHERE order_id=? ORDER BY id',[orderId]);
+  [order.renewals] = await pool.execute(
+    'SELECT r.card_id,r.duration_days,r.previous_expires_at,r.expires_at,r.operator_id,r.remark,r.created_at ' +
+    'FROM card_renewals r JOIN order_cards oc ON r.card_id=oc.card_id WHERE oc.order_id=? ORDER BY r.id DESC',[orderId]);
   return order;
 }
 
 function connCards(conn,orderId, reveal = false) {
   return conn.execute(
-    'SELECT c.id,c.card_suffix,c.card_type,c.status,c.is_activated,c.expires_at,c.retired_at,c.retire_reason,c.replacement_for' +
+    'SELECT c.id,c.card_suffix,c.card_type,c.status,c.is_activated,c.expires_at,c.retired_at,c.retire_reason,c.replacement_for,' +
+    '(SELECT id FROM licenses WHERE card_id=c.id LIMIT 1) AS license_id' +
     (reveal ? ',c.card_ciphertext' : '') + ' FROM order_cards oc JOIN cards c ON c.id=oc.card_id AND c.issued_order_id=oc.order_id WHERE oc.order_id=? ORDER BY c.id',
     [orderId]);
 }
@@ -159,7 +175,11 @@ async function delivery(conn,order) {
   const [rows] = await connCards(conn,order.id,true);
   const active = rows.filter(c => !c.retired_at);
   if (active.length !== order.quantity) throw new Error('交付记录不完整，请联系管理员');
-  return active.map(c => ({id:c.id,card:decryptCard(c.card_ciphertext),expires_at:c.expires_at,status:c.status}));
+  return active.map(c => {
+    const card=decryptCard(c.card_ciphertext);
+    if (!card) throw new Error('卡密暂不可用，请联系管理员');
+    return {id:c.id,card,expires_at:c.expires_at,status:c.status};
+  });
 }
 
-module.exports = {generateOrderNo, getProducts, createOrder, fulfillOrder, getList, getById, lockOrder, recordEntry, delivery};
+module.exports = {held,generateOrderNo, getProducts, createOrder, fulfillOrder, getList, getById, lockOrder, recordEntry, delivery};

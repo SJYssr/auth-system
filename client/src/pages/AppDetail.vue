@@ -28,6 +28,7 @@
       <!-- 应用详情内容 -->
       <div v-else-if="currentApp" class="app-content">
         <AppHeaderCard :app="currentApp" />
+        <StoreOffers :key="currentApp.id" v-if="currentApp.has_store" :app-id="currentApp.id" />
 
         <!-- 内容导航 -->
         <section class="content-nav-section">
@@ -73,11 +74,12 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useBusinessStore } from '@/stores/modules/business'
 import AppHeaderCard from './app-detail/AppHeaderCard.vue'
+import StoreOffers from './store/StoreOffers.vue'
 import AppDocPanel from './app-detail/AppDocPanel.vue'
 import AppFeatureGrid from './app-detail/AppFeatureGrid.vue'
 
@@ -99,26 +101,20 @@ const findDoc = (type) => {
 const introDoc = computed(() => findDoc('intro'))
 const deployDoc = computed(() => findDoc('deploy'))
 
-// 加载应用详情
-const loadAppDetail = async () => {
-  const appId = route.params.id
-  if (!appId) {
-    ElMessage.error('应用ID不存在')
-    goBack()
-    return
-  }
-
+// A navigation can reuse this view. Clear the previous purchase form first.
+let loadGeneration = 0
+async function loadAppDetail(appId) {
+  const mine = ++loadGeneration
+  currentApp.value = null
+  if (!appId) return
+  loading.value = true
   try {
-    loading.value = true
     const response = await businessStore.getPublicAppDetail(appId)
-
-    currentApp.value = response.data
-
+    if (mine === loadGeneration) currentApp.value = response.data
   } catch (error) {
-    console.error('加载应用详情失败:', error)
-    ElMessage.error('加载应用详情失败')
+    if (mine === loadGeneration) ElMessage.error(error.message || '加载应用详情失败')
   } finally {
-    loading.value = false
+    if (mine === loadGeneration) loading.value = false
   }
 }
 
@@ -131,9 +127,7 @@ const goBack = () => {
   }
 }
 
-onMounted(async () => {
-  await loadAppDetail()
-})
+watch(() => route.params.id, loadAppDetail, { immediate: true })
 </script>
 
 <style scoped>

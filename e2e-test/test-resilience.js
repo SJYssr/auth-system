@@ -6,7 +6,7 @@ const net = require('node:net');
 const {once} = require('node:events');
 const {setTimeout: delay} = require('node:timers/promises');
 const {createHistogram, performance} = require('node:perf_hooks');
-const {assert,crypto,pool,one,services,fixtureAdmin} = require('./isolated-api');
+const {assert,crypto,pool,one,services,captcha,fixtureAdmin} = require('./isolated-api');
 const {runMigrations} = require('../server/src/utils/migrationRunner');
 
 async function listen(server) {
@@ -34,7 +34,8 @@ async function service(suite) {
   await new Promise(resolve=>socket.close(resolve));
   const base='http://127.0.0.1:'+port;
   const env = { ...process.env, DB_PORT:String(dbPort), NODE_ENV:'production', PORT:String(port),
-    BIND_HOST:'127.0.0.1', TRUST_PROXY:'false', DETECT_PUBLIC_IP:'false', INITIAL_ADMIN_PASSWORD:'',
+    ADMIN_NETWORKS:'loopback', ADMIN_MFA_REQUIRED:'false', ADMIN_WEB_ORIGIN:'https://admin.example.test',
+    CORS_ORIGINS:'https://admin.example.test', BIND_HOST:'127.0.0.1', TRUST_PROXY:'false', DETECT_PUBLIC_IP:'false', INITIAL_ADMIN_PASSWORD:'',
     INITIAL_ADMIN_USERNAME:'',SMTP_HOST:'',SMTP_USER:'',SMTP_PASS:'', BACKUP_ENABLED:'false',METRICS_TOKEN:'',
     LICENSE_SIGNING_KEY:crypto.generateKeyPairSync('ed25519').privateKey.export({type:'pkcs8',format:'der'}).toString('hex') };
   const child = spawn(process.execPath,[path.join(__dirname,'../server/src/index.js')],{env,stdio:['ignore','pipe','pipe']});
@@ -42,7 +43,7 @@ async function service(suite) {
   let diagnostics='';
   child.stdout.resume();
   child.stderr.on('data',data=>{diagnostics=(diagnostics+data).slice(-1400);});
-  const get = url => fetch(base+url,{signal:AbortSignal.timeout(3000)});
+  const get = (url,headers) => fetch(base+url,{headers,signal:AbortSignal.timeout(3000)});
   try {
     for (let i=0;i<100;i++) {
       if (child.exitCode!==null) throw new Error('Service stopped unexpectedly');
@@ -52,12 +53,12 @@ async function service(suite) {
     assert.equal((await get('/health')).status,200);
     await suite({
       get, interrupt:()=>{paused=true;closeLinks();}, restore:()=>{paused=false;},
-      async post(url,data) {
+      async post(url,data,headers={}) {
         const start = performance.now();
-        const r=await fetch(base+url,{method:'POST',headers:{'Content-Type':'application/json'},
+        const r=await fetch(base+url,{method:'POST',headers:{'Content-Type':'application/json',...headers},
           body:JSON.stringify(data),signal:AbortSignal.timeout(8000)});
         const json=await r.json();
-        return {status:r.status,json,retry:r.headers.get('retry-after'),ms:performance.now()-start};
+        return {status:r.status,json,cookie:r.headers.get('set-cookie'),cache:r.headers.get('cache-control'),retry:r.headers.get('retry-after'),ms:performance.now()-start};
       }
     });
   } catch (err) {
@@ -83,6 +84,34 @@ function stats(name,h) {
   return {operation:name,count:h.count,p95_ms:h.percentile(95)/1000,p99_ms:h.percentile(99)/1000,max_ms:h.max/1000};
 }
 
+async function productionLogin(post,{username,password}) {
+  // This exercises production cookie attributes and origin selection over a
+  // loopback upstream. The browser-facing TLS endpoint is a deployment check.
+  const mode={'X-Session-Mode':'cookie',Origin:'https://admin.example.test'};
+  const first=await post('/api/public/login',{username,password,...await captcha()},mode);
+  assert.equal(first.status,200);
+  assert.equal(first.json.data?.mfa_required,true);
+  assert.equal(first.cookie,null);
+  assert.match(first.cache,/no-store/);
+  const factor=require('../server/node_modules/otpauth').URI.parse(first.json.data.uri);
+  const verified=await post('/api/public/mfa',{challenge:first.json.data.challenge,code:factor.generate()},mode);
+  assert.equal(verified.json.success,true);
+  assert.equal(verified.json.data.token,undefined);
+  assert.match(verified.cache,/no-store/);
+  for (const attr of ['HttpOnly','Secure','SameSite=Strict','Path=/api']) {
+    assert.ok(verified.cookie.split('; ').includes(attr),'Missing '+attr);
+  }
+  const session={...mode,Cookie:verified.cookie.split(';')[0]};
+  const step='/api/admin/step-up';
+  assert.equal((await post(step,{password},{...session,Origin:'https://other.example.test'})).status,403);
+  assert.equal((await post('/api/admin/apps',{},session)).status,428);
+  assert.equal((await post(step,{password},session)).json.success,true);
+  assert.equal((await post('/api/admin/apps',{app_name:crypto.randomUUID()},session)).json.success,true);
+  assert.equal((await post('/api/admin/logout',{},session)).json.success,true);
+  assert.equal((await post(step,{password},session)).status,401);
+  console.log('PASS | production forces MFA, secure cookie flags, origin guard, step-up and logout revocation');
+}
+
 async function main() {
   const seconds = Number(process.env.E2E_LOAD_SECONDS || '0');
   assert.ok(Number.isInteger(seconds) && seconds>=0 && seconds<=86400);
@@ -96,6 +125,7 @@ async function main() {
   const sessions=[];
   const login = i=>({Card:cards[i],Mac:'synthetic-'+i,Softid:app.softid,Version:'2.0.0'});
   await service(async ({post,get,interrupt,restore})=>{
+    await productionLogin(post,actor);
     for (const Version of [undefined,'1.99.9','2.0.0-beta','2.0.0extra','bad']) {
       const r=await post('/login',{...login(0),Version});
       assert.equal(r.json.errcode,'-1008');
@@ -145,6 +175,7 @@ async function main() {
     assert.equal(hit.status,429);
     assert.ok(Number(hit.retry)>0);
     await beat(2);
+    assert.equal((await get('/metrics',{'X-Forwarded-For':'192.0.2.15'})).status,404);
     const metrics=await (await get('/metrics')).text();
     assert.match(metrics,/client_requests_total\{operation="heartbeat",outcome="throttled"\} 1/);
     assert.match(metrics,/http_request_duration_p99_ms\{route="POST \/heartbeat"\}/);

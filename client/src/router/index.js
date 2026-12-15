@@ -22,6 +22,12 @@ const routes = [
         meta: { requiresAuth: false, title: '管理员登录' }
       },
       {
+        path: '/orders',
+        name: 'OrderLookup',
+        component: () => import('@/pages/store/OrderLookup.vue'),
+        meta: { requiresAuth: false, title: '订单查询与售后' }
+      },
+      {
         path: '/products',
         name: 'Products',
         component: () => import('@/pages/Products.vue'),
@@ -77,6 +83,12 @@ const routes = [
         name: 'Webhooks',
         component: () => import('@/admin/super/Webhooks.vue'),
         meta: { title: 'Webhook 推送', permission: 'webhook:view' }
+      },
+      {
+        path: 'sales',
+        name: 'Sales',
+        component: () => import('@/admin/super/Sales.vue'),
+        meta: { title: '销售与售后', permission: 'order:view' }
       },
       {
         path: 'versions',

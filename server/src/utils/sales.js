@@ -37,7 +37,8 @@ function snapshot(product, plan) {
     throw new Error('仅支持单设备在线限时授权');
   }
   return {
-    product_name: product.name, unit_price: money(cents(product.price)),
+    product_name:product.name, unit_price:money(cents(product.price)),
+    description:product.description || '', contact:product.contact || '', refund_policy:product.refund_policy || '',
     plan_id: plan.id, plan_name: plan.name, card_type: type,
     duration_type: plan.duration_type, duration_value: integer(plan.duration_value, 1, maxUnits[plan.duration_type], '期限'),
     renewable: integer(plan.renewable, 0, 1, '续费开关'), transfer_limit: integer(plan.transfer_limit, 0, 10000, '换绑上限'),

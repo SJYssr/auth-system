@@ -6,7 +6,6 @@ export const useBusinessStore = defineStore('business', () => {
   const apps = ref({})
   const adminLogs = ref({})
   const websiteInfo = ref({})
-  const cards = ref({})
   const versions = ref({})
   const dashboardData = ref({
     overview: {
@@ -90,11 +89,8 @@ export const useBusinessStore = defineStore('business', () => {
   })
 
   // 卡密相关
-  const fetchCards = (params) => handleAsync(async () => {
-    const response = await superCardService.getAll(params)
-    cards.value = response || {}
-    return response
-  })
+  // Unmasked codes must remain in the requesting view, never a shared store.
+  const fetchCards = (params) => handleAsync(() => superCardService.getAll(params))
 
   const saveCard = (data) => handleAsync(async () => {
     const response = data.id
@@ -132,7 +128,6 @@ export const useBusinessStore = defineStore('business', () => {
     adminLogs,
     dashboardData,
     websiteInfo,
-    cards,
     versions,
     fetchSuperApps,
     saveApp,

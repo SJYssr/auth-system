@@ -104,6 +104,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '@/stores/modules/app'
 import {
+  ShoppingBag,
   HomeFilled,
   Close,
   Monitor,
@@ -184,6 +185,7 @@ const menus = [
       { path: '/admin/versions', icon: 'Upload', title: '版本管理' }
     ]
   },
+  { path: '/admin/sales', icon: ShoppingBag, title: '销售与售后' },
   {
     path: '/admin/api-management',
     icon: 'Management',

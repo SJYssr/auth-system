@@ -55,7 +55,7 @@
       <!-- 右侧柱状图 -->
       <div class="chart-container">
         <div class="chart-header">
-          <div class="chart-title">各应用收入分布</div>
+          <div class="chart-title">各应用已激活卡面值</div>
         </div>
         <div ref="lineChart" class="chart-content"></div>
       </div>
@@ -218,7 +218,7 @@ const initRevenueChart = () => {
     legend: { data: cardTypes, top: 0, itemHeight: 8, itemWidth: 12, textStyle: { fontSize: 12 } },
     grid: { top: '22%', left: '3%', right: '4%', bottom: '3%', containLabel: true },
     xAxis: { type: 'category', data: x, axisTick: { alignWithLabel: true } },
-    yAxis: { type: 'value', name: '收入(元)', minInterval: 1 },
+    yAxis: { type: 'value', name: '面值(元)', minInterval: 1 },
     series: cardTypes.map((ct, i) => ({
       name: ct, type: 'bar', barWidth: '18%',
       data: data.map(d => Number(d[ct] ?? 0)),

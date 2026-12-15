@@ -105,14 +105,25 @@ async function revokeAll(conn,id) {
   await conn.execute("UPDATE admin_sessions SET revoked_at=NOW(),revoke_reason='mfa_changed' WHERE admin_id=? AND revoked_at IS NULL",[id]);
 }
 
-async function elevate(admin,password) {
-  if (typeof password !== 'string' || !password || password.length>256) return false;
-  const [[row]]=await pool.execute("SELECT password FROM admins WHERE id=? AND status='enabled'",[admin.id]);
-  if (!row || !await bcrypt.compare(password,row.password)) return false;
-  const [updated]=await pool.execute(
-    'UPDATE admin_sessions s JOIN admins a ON a.id=s.admin_id SET s.step_up_until=NOW()+INTERVAL 3 MINUTE '+
-    "WHERE s.id=? AND s.admin_id=? AND s.revoked_at IS NULL AND a.status='enabled' AND BINARY a.password=? AND s.idle_expires_at>NOW() AND s.absolute_expires_at>NOW()",
-    [admin.session_id,admin.id,row.password]);
-  return updated.affectedRows===1;
+async function elevate(admin,password,ip) {
+  const audit = require('./securityJournal');
+  const valid = typeof password === 'string' && password.length>0 && password.length<=256;
+  const row = valid && (await pool.execute(
+    "SELECT password FROM admins WHERE id=? AND status='enabled'",[admin.id]))[0][0];
+  if (!row || !await bcrypt.compare(password,row.password)) {
+    await audit.append({actor:admin.id,ip,action:'step-up',phase:'denied'});
+    return false;
+  }
+  return transaction(async conn=>{
+    const [updated]=await conn.execute(
+      'UPDATE admin_sessions s JOIN admins a ON a.id=s.admin_id SET s.step_up_until=NOW()+INTERVAL 3 MINUTE '+
+      "WHERE s.id=? AND s.admin_id=? AND s.revoked_at IS NULL AND a.status='enabled' AND BINARY a.password=? " +
+      'AND (a.is_superuser=1 OR a.expires_at IS NULL OR a.expires_at>NOW()) AND s.idle_expires_at>NOW() AND s.absolute_expires_at>NOW()',
+      [admin.session_id,admin.id,row.password]);
+    const ok = updated.affectedRows===1;
+    // Do not grant an elevated session if its proof cannot be persisted.
+    await audit.append({actor:admin.id,ip,action:'step-up',phase:ok?'success':'denied'},conn);
+    return ok;
+  });
 }
 module.exports = {begin, complete, elevate, required};

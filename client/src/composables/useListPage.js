@@ -21,7 +21,16 @@ export function useListPage({ fetcher, filters = {}, perPage = 20 }) {
   const filterState = reactive({ ...filters })
   const pagination = ref({ page: 1, per_page: perPage, total_records: 0 })
 
+  let sequence = 0
+  function clearRows() {
+    sequence++
+    rows.value = []
+    pagination.value.total_records = 0
+    loading.value = false
+  }
+
   const fetchData = async () => {
+    const current = ++sequence
     try {
       loading.value = true
       // 只下发分页与筛选参数，total_records 等回显字段不回传
@@ -30,13 +39,14 @@ export function useListPage({ fetcher, filters = {}, perPage = 20 }) {
         per_page: pagination.value.per_page,
         ...filterState
       })
+      if (sequence !== current) return
       rows.value = response?.data || []
       pagination.value.total_records = Number(response?.pagination?.total_records) || 0
     } catch (error) {
-      console.error('列表加载失败:', error)
+      if (sequence !== current) return
       ElMessage.error(error.message || '加载失败')
     } finally {
-      loading.value = false
+      if (sequence === current) loading.value = false
     }
   }
 
@@ -56,5 +66,5 @@ export function useListPage({ fetcher, filters = {}, perPage = 20 }) {
     fetchData()
   }
 
-  return { rows, loading, filters: filterState, pagination, fetchData, handleSearch, handleCurrentChange, handleSizeChange }
+  return { rows, loading, filters: filterState, pagination, clearRows, fetchData, handleSearch, handleCurrentChange, handleSizeChange }
 }

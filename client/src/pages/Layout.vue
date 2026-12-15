@@ -16,6 +16,7 @@
         <div class="header-actions">
           <router-link to="/" class="nav-link">首页</router-link>
           <router-link to="/products" class="nav-link">产品中心</router-link>
+          <router-link to="/orders" class="nav-link">订单查询</router-link>
           <router-link to="/about" class="nav-link">关于我们</router-link>
         </div>
       </div>
@@ -178,7 +179,7 @@ onMounted(() => {
   background: #f8fafc;
 }
 
-.nav-link.router-link-active {
+.nav-link.router-link-exact-active {
   color: #3b82f6;
   background: #f1f5f9;
   border: 1px solid rgb(219, 223, 233);
@@ -578,6 +579,14 @@ onMounted(() => {
 }
 
 @media (max-width: 768px) {
+  .header-actions { gap: 2px; }
+  .header-actions .nav-link { padding: 7px; font-size: 13px; white-space: nowrap; }
+  .logo span { max-width: 22vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 530px) {
+    .logo span { display: none; }
+    .header-container { gap: 4px; }
+    .header-actions .nav-link { padding: 6px 4px; }
+  }
   .nav {
     display: none;
   }

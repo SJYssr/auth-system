@@ -204,6 +204,15 @@ function buildAllowedOrigins(publicIp) {
     message: { success:false, message:'验证过于频繁，请稍后再试' }
   }));
 
+  app.post(['/api/public/store/orders','/api/public/store/support'], rateLimit({
+    windowMs:60000,max:8,store:new MySQLStore('store-write'),
+    message:{success:false,message:'操作过于频繁，请稍后重试'}
+  }));
+  app.post(['/api/public/store/lookup','/api/public/store/cancel'], rateLimit({
+    windowMs:60000,max:30,store:new MySQLStore('store-read'),
+    message:{success:false,message:'查询过于频繁，请稍后重试'}
+  }));
+
   // 验证码接口限流
   app.use('/api/public/captcha', rateLimit({
     windowMs: 60 * 1000,
@@ -263,7 +272,9 @@ function buildAllowedOrigins(publicIp) {
     } else {
       const remote = req.socket.remoteAddress || '';
       const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-      if (!loopback) return res.status(404).type('text/plain').send('Not Found');
+      const forwarded = ['forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto','x-real-ip']
+        .some(name => req.get(name) !== undefined);
+      if (!loopback || forwarded) return res.status(404).type('text/plain').send('Not Found');
     }
     res.type('text/plain').send(observability.prometheusMetrics());
   });
@@ -273,7 +284,7 @@ function buildAllowedOrigins(publicIp) {
   // 超管初始化接口：仅接受带外 SETUP_TOKEN（服务端环境变量），
   // 不再提供任何“查询/下发 setup token”的 GET 接口——token 绝不进 HTTP 响应。
   // 未配置 SETUP_TOKEN 时该接口整体关闭。
-  app.post('/api/setup', rateLimit({
+  app.post('/api/setup', require('./middleware/adminSecurity').guard, rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 10,
     store: new MySQLStore('setup'),

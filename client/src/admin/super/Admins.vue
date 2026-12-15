@@ -41,11 +41,14 @@
             </template>
           </template>
         </el-table-column>
-        <el-table-column label="激活用量" width="140">
+        <el-table-column label="激活额度占用" width="164">
           <template #default="{ row }">
             <span v-if="row.is_superuser === 1" style="color:#909399">不限</span>
             <template v-else>
-              <span style="font-size:13px">{{ row.activated_used ?? 0 }} / {{ row.effective_max_card_activations === -1 ? '不限' : row.effective_max_card_activations }}</span>
+              <span style="font-size:13px">{{ row.activation_capacity_used ?? 0 }} / {{ row.effective_max_card_activations === -1 ? '不限' : row.effective_max_card_activations }}</span>
+              <div v-if="row.reserved_cards || row.reserved_orders" style="font-size:12px;color:#606266">
+                待激活 {{ row.reserved_cards }} · 待确认 {{ row.reserved_orders }}
+              </div>
               <el-tag v-if="row.activations_plan_delta > 0" type="warning" size="small" style="margin-left:4px">+{{ row.activations_plan_delta }}</el-tag>
             </template>
           </template>

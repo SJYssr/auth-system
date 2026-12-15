@@ -26,16 +26,19 @@ curl --fail http://localhost:3000/health   # {"status":"ok"} 即就绪
 环境要求：Node.js 24 LTS、MySQL ≥ 8.0。
 
 ```bash
-# 1. 初始化数据库（含默认数据；已有旧库只执行文件末尾的增量段落）
+# 1. 仅空库导入基线，已有旧库从备份副本演练启动迁移
 #    --default-character-set 必须指定：客户端默认 latin1 时中文会被双重编码入库
 mysql -h <DB_HOST> -u <DB_USER> -p --default-character-set=utf8mb4 < server/schema.sql
 
-# 2. 后端
-cd server && cp .env.example .env   # 按实际修改
-npm ci && npm start                 # 默认 3000 端口
+# 2. 从仓库根目录配置后端并构建前端
+cp server/.env.example server/.env
+# 填写真实数据库配置、初始管理员、密钥和后台来源
+npm ci --prefix server
+npm ci --prefix client
+npm run build --prefix client
 
-# 3. 前端（构建产物交由后端同源托管，无需单独部署）
-cd client && npm ci && npm run build
+# 3. 生产环境强制管理员 MFA，浏览器需通过 HTTPS 登录
+NODE_ENV=production npm start --prefix server
 ```
 
 ## 反向代理（Nginx 示例）
@@ -47,17 +50,21 @@ server {
     ssl_certificate_key /etc/nginx/tls/privkey.pem;
     server_name your-domain.com;
 
+    # 从内网单独采集，禁止公共入口代理本机监控地址
+    location = /metrics { return 404; }
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $http_host;
     }
 }
 ```
 
-应用端口和数据库端口默认仅监听宿主机回环地址。生产域名应在反向代理上配置 HTTPS。在单层反代场景设置 `TRUST_PROXY=1`，按真实客户端 IP 限流。异机反代可通过 `APP_BIND_ADDRESS` 指定内网地址，并通过防火墙仅放行该代理访问应用端口。服务启动时会自动探测公网 IP 加入 CORS 白名单；使用域名/HTTPS 时请在 `.env` 配置 `CORS_ORIGINS`。
+应用端口和数据库端口在默认 Compose 配置中仅监听宿主机回环地址。生产域名应在反向代理上配置 HTTPS。在单层反代场景设置 `TRUST_PROXY=1`，按真实客户端 IP 限流。异机反代可通过 `APP_BIND_ADDRESS` 指定内网地址，并通过防火墙仅放行该代理访问应用端口。默认关闭公网 IP 探测。用 `CORS_ORIGINS` 和 `ADMIN_WEB_ORIGIN` 声明实际 HTTPS 来源。
 
-同源部署无需为前端单独配置；若前后端分域部署，必须把前端域名加入 `CORS_ORIGINS`。
+管理端建议前后端同源部署。跨域时还需核对 `ADMIN_WEB_ORIGIN`、Cookie 的同站限制和 `CORS_ORIGINS`。
 
 ## 环境变量
 
@@ -79,8 +86,8 @@ server {
 
 限流计数（`rate_limits` 表）、图形验证码（`captchas` 表）、Webhook 投递队列（`webhook_deliveries` 表）均存储在 MySQL 中，可水平扩展多个应用副本共享状态：
 
-- 限流阈值按「所有副本合计」生效；存储故障时限流 fail-open 放行，不影响正常请求。
-- Webhook 投递失败按 30s→1m→5m→30m→1h 自动重试（最多 6 次尝试），重试扫描用 `FOR UPDATE ... SKIP LOCKED` 认领，多副本不会重复投递；投递记录保留 14 天。
+- 所有副本共用限流配额。存储故障返回 HTTP 503 和 `Retry-After`，恢复后可用原会话重试。
+- Webhook 投递失败按 30s→1m→5m→30m→1h 自动重试（最多 6 次尝试），重试扫描用 `FOR UPDATE ... SKIP LOCKED` 认领，租约过期后可能再次投递，接收方必须按事件 ID 去重。成功记录保留 14 天。
 - 到期邮件提醒同样以原子 UPDATE 认领，多副本不会重复发送。
 
 ## 升级流程
@@ -194,5 +201,5 @@ bash server/scripts/offsite-backup.sh restore /secure/restore.sql.gz
 
 - 客户端每分钟登录上限为同一出口 240 次，同一出口和应用的单卡 15 次、设备 45 次。另有每出口 40 次失败预算，成功和要求升级的请求在完成时退还预算，处理中的登录暂占预算。心跳独立限制为同一出口 6,000 次、单会话 20 次。计数使用 MySQL，卡号和令牌只参与带密钥摘要。计数失败返回 503，达到上限返回 429，客户端尊重 `Retry-After`。出口规模不同的场所先做容量验收。
 - 采集受限的 `/metrics`。建议使用独立的 `METRICS_TOKEN`、TLS 和监控网段限制。将 [告警示例](./prometheus-alerts.yml) 加入 Prometheus 的规则文件，采集任务名设为 `auth-system`。P95 / P99 是每实例每路由最近 1,000 次请求的样本分位数。阈值为试运行起点，应结合业务峰值调整，接入实际通知并演练。进程存活使用 `/live`，流量就绪使用 `/health`，后者依赖数据库。
-- 本机容量验证使用 `e2e-test/test-resilience.js`，只允许回环地址上已导入 schema 的独立临时库。设置 `E2E_LOAD_SECONDS=1800` 会创建 160 张测试卡，先登录并心跳，再按每 0.5 秒 12 个并发请求执行。结束时只断开测试子进程的数据库代理，验证健康状态和原会话恢复。数据库由测试调用方负责回收。该配置不代表实际生产峰值。
+- 本机容量验证使用 `e2e-test/test-resilience.js`，只允许回环地址上已导入 schema 的独立临时库。设置 `E2E_LOAD_SECONDS=1800` 会创建 160 张测试卡，先登录并心跳，再按每 0.5 秒 12 个并发请求执行。结束时只断开测试子进程的数据库代理，验证健康状态和原会话恢复。通过 `npm --prefix e2e-test run test:local` 运行时由测试脚本自动回收数据库。该配置不代表实际生产峰值。
 - 激活、停用、启用、删除与对应的 Webhook 待投记录在同一事务内完成。首次投递在提交后开始，中断后 60 秒租约到期可再投递。接收方先按原始请求体验证签名，再按 `event_id` 去重。相同事件可能多次到达，重试沿用相同正文。成功记录保留 14 天，失败项需处理并补投。在删除 Webhook 前先核对积压，删除会级联移除其投递记录。

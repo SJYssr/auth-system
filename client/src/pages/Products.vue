@@ -135,12 +135,10 @@ import { ref, onMounted, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
-import { useAppStore } from '@/stores/modules/app'
 import { useBusinessStore } from '@/stores/modules/business'
 import { publicAppsService, publicCategoryService } from '@/utils/service'
 
 const router = useRouter()
-const appStore = useAppStore()
 const businessStore = useBusinessStore()
 
 // 产品数据
@@ -206,9 +204,9 @@ const applyFiltersAndPaginate = () => {
 
   // 价格类型过滤 (apps表用is_free字段)
   if (searchForm.price_type === 'free') {
-    filtered = filtered.filter(p => p.is_free == 1)
+    filtered = filtered.filter(isProductFree)
   } else if (searchForm.price_type === 'paid') {
-    filtered = filtered.filter(p => p.is_free != 1)
+    filtered = filtered.filter(p => !isProductFree(p))
   }
 
   // 分类过滤（category_id 与后端 apps.category_id 对应）
@@ -272,24 +270,13 @@ const handleProductAction = (product) => {
     return
   }
 
-  // 检查登录状态
-  const isLoggedIn = appStore.initializeInfo?.login_status?.is_logged_in
-
-  if (!isLoggedIn) {
-    // 未登录，跳转到登录页面（登录页是 hash 根路径 '/'，此前跳 /login 为死链）
-    ElMessage.info('请先登录后再进行购买')
-    router.push('/')
-    return
-  }
-
-  // 进入应用详情页购买/下载（此前跳转的 /admin/appcenter 路由不存在，是死链）
-  router.push(`/app/${product.id}`)
+  viewProductDetail(product)
 }
 
 // 判断产品是否免费 (apps表没有price字段，用is_free判断)
 const isProductFree = (product) => {
   if (!product) return false
-  return product.is_free == 1 || product.is_free === true
+  return !product.has_store && (product.is_free == 1 || product.is_free === true)
 }
 
 // 获取操作按钮文本
@@ -297,7 +284,7 @@ const getActionText = (product) => {
   if (!product) return '查看'
   if (product.status !== 'enabled') return '维护中'
   if (isProductFree(product)) return '免费使用'
-  return '立即购买'
+  return product.has_store ? '选择授权' : '查看详情'
 }
 
 

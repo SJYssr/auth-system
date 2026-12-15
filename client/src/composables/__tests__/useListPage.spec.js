@@ -16,6 +16,26 @@ beforeEach(() => {
 })
 
 describe('useListPage', () => {
+  it('清空列表或切换视图后忽略迟到的明文响应', async () => {
+    const late = []
+    const { rows, fetchData, clearRows, loading } = useListPage({
+      fetcher: () => new Promise(resolve => late.push(resolve))
+    })
+    const old = fetchData()
+    clearRows()
+    late[0](paginated([{ card: 'private' }], 1))
+    await old
+    expect(rows.value).toEqual([])
+    expect(loading.value).toBe(false)
+    const previous = fetchData()
+    const latest = fetchData()
+    late[2](paginated([{ card: '****' }], 1))
+    await latest
+    late[1](paginated([{ card: 'private' }], 1))
+    await previous
+    expect(rows.value).toEqual([{ card: '****' }])
+  })
+
   it('fetchData 拉取数据并解析分页契约', async () => {
     const fetcher = vi.fn().mockResolvedValue(paginated([{ id: 1 }], 42))
     const { rows, loading, pagination, fetchData } = useListPage({ fetcher })

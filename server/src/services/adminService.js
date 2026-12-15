@@ -76,7 +76,11 @@ async function getList(adminId = null) {
     `SELECT a.id, a.username, a.email, a.is_superuser, a.status, a.last_login, a.expires_at,
       a.max_apps, a.max_card_activations, a.created_at,
       COALESCE((SELECT COUNT(*) FROM apps ap WHERE ap.owner_id = a.id), 0) AS apps_used,
-      COALESCE((SELECT COUNT(*) FROM cards c WHERE c.owner_id = a.id AND c.is_activated = 1), 0) AS activated_used,
+      COALESCE((SELECT COUNT(*) FROM cards c WHERE c.owner_id = a.id AND c.retired_at IS NULL AND c.is_activated = 1), 0) AS activated_used,
+      (SELECT COUNT(*) FROM cards c WHERE c.owner_id=a.id AND c.retired_at IS NULL
+        AND c.is_activated=0 AND c.quota_reserved=1) AS reserved_cards,
+      (SELECT COALESCE(SUM(o.quantity),0) FROM orders o JOIN apps ap ON ap.id=o.app_id
+        WHERE ap.owner_id=a.id AND o.status='pending' AND o.reserved_until>NOW()) AS reserved_orders,
       COALESCE((SELECT SUM(delta) FROM admin_plans p WHERE p.admin_id = a.id AND p.type = 'max_apps'
         AND p.effective_at <= NOW() AND (p.expires_at IS NULL OR p.expires_at > NOW())), 0) AS apps_plan_delta,
       COALESCE((SELECT SUM(delta) FROM admin_plans p WHERE p.admin_id = a.id AND p.type = 'max_card_activations'
@@ -87,6 +91,8 @@ async function getList(adminId = null) {
     adminId === null ? [] : [adminId]
   );
   rows.forEach(r => {
+    r.reserved_orders = Number(r.reserved_orders);
+    r.activation_capacity_used = Number(r.activated_used) + Number(r.reserved_cards) + r.reserved_orders;
     r.effective_max_apps = r.max_apps === -1 ? -1 : effectiveLimit(r.max_apps, r.apps_plan_delta);
     r.effective_max_card_activations = r.max_card_activations === -1 ? -1 : effectiveLimit(r.max_card_activations, r.activations_plan_delta);
   });

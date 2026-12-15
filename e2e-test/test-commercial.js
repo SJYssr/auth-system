@@ -217,11 +217,17 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
         page.on('pageerror', error => errors.push(error.message));
         await page.context().addCookies([{ name:'auth_admin', value:tokens[0], domain:new URL(base).hostname, path:'/api', httpOnly:true, sameSite:'Strict' }]);
         await page.goto(`${base}/#/admin/cards?app_id=${appIds[0]}`);
-        const row = page.locator('.el-table__body tr').filter({ hasText: loginBody.Card });
+        const row = page.locator('.el-table__body tr').filter({ hasText: '****' + loginBody.Card.slice(-4) });
+        await row.waitFor()
+        assert.ok(!(await page.locator('.el-table__body').first().innerText()).includes(loginBody.Card))
+        await page.getByRole('button',{name:'查看完整卡号'}).click()
+        await page.locator('.el-table__body tr').filter({hasText:loginBody.Card}).waitFor()
+        await page.getByRole('button',{name:'隐藏完整卡号'}).click()
+        await row.waitFor()
         try {
           await row.getByRole('button', { name: '续费', exact: true }).click({ timeout: 10000 });
         } catch (err) {
-          console.error('Browser diagnostic:', page.url(), await page.locator('body').innerText(), errors);
+          console.error('Browser diagnostic:', page.url(), errors);
           throw err;
         }
         const dialog = page.getByRole('dialog', { name: '卡密续费' });
@@ -231,10 +237,10 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
         const result = await (await response).json();
         check('browser renewal dialog submits and persists', () => assert.equal(result.success, true));
         await page.reload();
-        await page.locator('.el-table__body tr').filter({ hasText: loginBody.Card }).getByRole('button', { name: '续费', exact: true }).waitFor();
+        await page.locator('.el-table__body tr').filter({ hasText: '****' + loginBody.Card.slice(-4) }).getByRole('button', { name: '续费', exact: true }).waitFor();
         const detail = await http(`/api/admin/cards/${card.id}`, tokens[0]);
         check('renewal survives browser refresh and database readback', () => { assert.equal(Date.parse(detail.data.expires_at), Date.parse(result.data.expires_at)); assert.deepEqual(errors, []); });
-        const deviceButton = page.locator('.el-table__body tr').filter({ hasText: loginBody.Card }).getByRole('button', { name: '设备', exact: true });
+        const deviceButton = page.locator('.el-table__body tr').filter({ hasText: '****' + loginBody.Card.slice(-4) }).getByRole('button', { name: '设备', exact: true });
         await deviceButton.click();
         const deviceDialog = page.getByRole('dialog', { name: '设备管理' });
         await deviceDialog.getByPlaceholder('输入新设备的软件机器码').fill('device-ui');
@@ -247,7 +253,7 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
         check('browser device change is enforced by actual client heartbeat', () => assert.equal(oldHeartbeat.errcode, '-1002'));
         loginBody.Mac = 'device-ui';
         await page.reload();
-        await page.locator('.el-table__body tr').filter({ hasText: loginBody.Card }).getByRole('button', { name: '设备', exact: true }).click();
+        await page.locator('.el-table__body tr').filter({ hasText: '****' + loginBody.Card.slice(-4) }).getByRole('button', { name: '设备', exact: true }).click();
         await page.getByRole('dialog', { name: '设备管理' }).getByText('device-ui', { exact: true }).first().waitFor();
         check('device binding survives browser refresh', () => assert.deepEqual(errors, []));
       } finally { await browser.close(); }

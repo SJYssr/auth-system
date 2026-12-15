@@ -54,9 +54,8 @@ async function sendLogin(req,res,result) {
 async function elevate(req,res) {
   const actor = req.currentUser.id;
   try {
-    const ok = await mfa.elevate(req.currentUser,req.body?.password);
+    const ok = await mfa.elevate(req.currentUser,req.body?.password,req.ip);
     if (!ok) journal.alert('step_up_failed', actor, req.ip);
-    await journal.append({ actor, ip:req.ip, action:'step-up', phase:ok?'success':'denied' });
     return res.json(ok ? success(null) : error('密码验证失败'));
   } catch {
     journal.alert('step_up_error', actor, req.ip);
