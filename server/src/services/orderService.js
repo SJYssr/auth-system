@@ -1,174 +1,165 @@
-/**
- * 订单服务——商业闭环：购买 → 支付 → 自动发卡
- */
 const pool = require('../config/db');
-const crypto = require('crypto');
+const crypto = require('node:crypto');
 const cardService = require('./cardService');
-const { hashCard } = require('../utils/cardCrypto');
+const { decryptCard } = require('../utils/cardCrypto');
+const transaction = require('../utils/transaction');
+const sales = require('../utils/sales');
 
-/** 生成订单号（20 位） */
 function generateOrderNo() {
-  const ts = Date.now().toString(36).toUpperCase();
-  const rand = crypto.randomBytes(4).toString('hex').toUpperCase();
-  return `ORD${ts}${rand}`.slice(0, 20);
+  return 'ORD' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(8).toString('hex').toUpperCase();
 }
+const held = "(SELECT COALESCE(SUM(r.quantity),0) FROM orders r WHERE r.product_id=p.id AND r.status='pending' AND r.reserved_until>NOW())";
 
-/** 产品列表 */
 async function getProducts(filters = {}, page = 1, pageSize = 20) {
-  const conds = ['status = ?'];
-  const values = ['active'];
-  if (filters.app_id) { conds.push('app_id = ?'); values.push(filters.app_id); }
-  if (filters.owner_id !== undefined) {
-    conds.push('EXISTS (SELECT 1 FROM apps a WHERE a.id = products.app_id AND a.owner_id = ?)');
-    values.push(filters.owner_id);
-  }
-  const whereSql = ` WHERE ${conds.join(' AND ')}`;
-  const offset = (page - 1) * pageSize;
-  const [rows] = await pool.execute(
-    `SELECT * FROM products${whereSql} ORDER BY sort_order ASC, id ASC LIMIT ? OFFSET ?`,
-    [...values, String(pageSize), String(offset)]
-  );
-  const [countRes] = await pool.execute(`SELECT COUNT(*) as total FROM products${whereSql}`, values);
-  return { rows, pagination: { page, pageSize, total: countRes[0].total } };
-}
-
-/** 创建订单 */
-async function createOrder({ product_id, quantity, customer_email, customer_phone, customer_ip }) {
-  if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000) throw new Error('购买数量必须为1到1000的整数');
-  const [products] = await pool.execute('SELECT * FROM products WHERE id = ? AND status = ?', [product_id, 'active']);
-  if (products.length === 0) throw new Error('产品不存在或已下架');
-  const product = products[0];
-
-  if (product.stock !== -1 && product.sold_count + quantity > product.stock) {
-    throw new Error('库存不足');
-  }
-
-  const orderNo = generateOrderNo();
-  const amount = Number(product.price) * quantity;
-
-  const [result] = await pool.execute(
-    `INSERT INTO orders (order_no, product_id, app_id, plan_id, quantity, amount, status, customer_email, customer_phone, customer_ip)
-     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    [orderNo, product_id, product.app_id, product.plan_id, quantity, amount,
-     customer_email || null, customer_phone || null, customer_ip || null]
-  );
-
-  return { order_id: result.insertId, order_no: orderNo, amount };
-}
-
-/** 支付成功后自动发卡 */
-async function fulfillOrder(orderId, payMethod, transactionId, operator) {
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-
-    const [orders] = await conn.execute('SELECT * FROM orders WHERE id = ? FOR UPDATE', [orderId]);
-    if (orders.length === 0) throw new Error('订单不存在');
-    const order = orders[0];
-    if (!Number.isSafeInteger(order.quantity) || order.quantity < 1 || order.quantity > 1000) throw new Error('订单数量无效');
-    if (order.status !== 'pending') throw new Error(`订单状态为 ${order.status}，不可发货`);
-
-    // 产品行锁串行化库存检查；所有发卡与订单变更使用同一事务连接。
-    const [products] = await conn.execute('SELECT * FROM products WHERE id = ? FOR UPDATE', [order.product_id]);
-    const product = products[0];
-    if (!product || product.app_id !== order.app_id || product.status !== 'active') throw new Error('产品不存在或已下架');
-    if (product.stock !== -1 && product.sold_count + order.quantity > product.stock) throw new Error('库存不足');
-    const [apps] = await conn.execute('SELECT owner_id, status FROM apps WHERE id = ? FOR UPDATE', [order.app_id]);
-    if (!apps.length || apps[0].status !== 'enabled') throw new Error('应用不存在或已禁用');
-    if (!operator || (operator.is_superuser !== 1 && Number(apps[0].owner_id) !== Number(operator.id))) throw new Error('无权操作该订单');
-    if (!order.plan_id) throw new Error('订单未关联授权方案，不能发卡');
-    const [plans] = await conn.execute('SELECT * FROM license_plans WHERE id = ? AND app_id = ?', [order.plan_id, order.app_id]);
-    const plan = plans[0];
-    const cardTypes = { hours: '小时卡', days: '天卡', weeks: '周卡', months: '月卡', years: '年卡' };
-    if (!plan || plan.status !== 'enabled') throw new Error('授权方案不存在或已停用');
-    if (!cardTypes[plan.duration_type] || !Number.isSafeInteger(plan.duration_value) || plan.duration_value <= 0) {
-      throw new Error('当前发卡仅支持有效的限时授权方案');
-    }
-    // 旧版卡密只支持单设备在线授权，不能静默出售尚未接通的高级策略。
-    const features = typeof plan.features === 'string' ? JSON.parse(plan.features) : plan.features;
-    if (plan.device_limit !== 1 || plan.concurrent_limit !== 1 || plan.offline_days !== 0 || (features && features.length)) {
-      throw new Error('该方案包含尚未接通的高级授权策略，不能发卡');
-    }
-
-    // 标记为已支付
-    await conn.execute(
-      "UPDATE orders SET status = 'paid', pay_method = ?, pay_transaction_id = ?, paid_at = NOW() WHERE id = ?",
-      [payMethod, transactionId, orderId]
-    );
-
-    // 自动发卡：生成 quantity 张卡密
-    const cards = await cardService.createCards(
-      order.app_id, order.quantity, cardTypes[plan.duration_type], Number(order.amount) / order.quantity,
-      plan.duration_value, `订单 ${order.order_no}`, '', apps[0].owner_id, conn
-    );
-
-    if (cards.length !== order.quantity) throw new Error('发卡数量不完整');
-
-    // 关联卡密到订单
-    for (const cardCode of cards) {
-      const [cardRows] = await conn.execute('SELECT id FROM cards WHERE app_id = ? AND card_hash = ?', [order.app_id, hashCard(cardCode)]);
-      if (cardRows.length !== 1) throw new Error('发卡关联失败');
-      await conn.execute('INSERT INTO order_cards (order_id, card_id) VALUES (?, ?)', [orderId, cardRows[0].id]);
-    }
-
-    // 更新产品销量
-    await conn.execute('UPDATE products SET sold_count = sold_count + ? WHERE id = ?', [order.quantity, order.product_id]);
-
-    // 标记为已发货
-    await conn.execute("UPDATE orders SET status = 'fulfilled', fulfilled_at = NOW() WHERE id = ?", [orderId]);
-
-    await conn.commit();
-    return { order_no: order.order_no, cards };
-  } catch (err) {
-    await conn.rollback().catch(() => {});
-    throw err;
-  } finally {
-    conn.release();
-  }
-}
-
-/** 订单列表（后台） */
-async function getList(filters = {}, page = 1, pageSize = 20) {
-  const conds = [];
+  const conds = ['1=1'];
   const values = [];
-  if (filters.owner_id !== undefined) {
-    conds.push('EXISTS (SELECT 1 FROM apps scope_app WHERE scope_app.id = o.app_id AND scope_app.owner_id = ?)');
-    values.push(filters.owner_id);
-  }
-  if (filters.status) { conds.push('o.status = ?'); values.push(filters.status); }
-  if (filters.order_no) { conds.push('o.order_no LIKE ?'); values.push(`%${filters.order_no}%`); }
-  const whereSql = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
-  const offset = (page - 1) * pageSize;
+  if (!filters.includeInactive) conds.push("p.status='active'");
+  if (filters.app_id) { conds.push('p.app_id=?'); values.push(filters.app_id); }
+  if (filters.owner_id !== undefined) { conds.push('a.owner_id=?'); values.push(filters.owner_id); }
+  const from = ' FROM products p JOIN apps a ON a.id=p.app_id LEFT JOIN license_plans l ON l.id=p.plan_id WHERE ' + conds.join(' AND ');
   const [rows] = await pool.execute(
-    `SELECT o.*, p.name AS product_name, a.app_name
-     FROM orders o
-     LEFT JOIN products p ON p.id = o.product_id
-     LEFT JOIN apps a ON a.id = o.app_id
-     ${whereSql} ORDER BY o.created_at DESC LIMIT ? OFFSET ?`,
-    [...values, String(pageSize), String(offset)]
-  );
-  const [countRes] = await pool.execute(`SELECT COUNT(*) as total FROM orders o${whereSql}`, values);
-  return { rows, pagination: { page, pageSize, total: countRes[0].total } };
+    'SELECT p.*,a.app_name,l.name AS plan_name,l.status AS plan_status,' + held + ' AS reserved_count' +
+    from + ' ORDER BY p.sort_order,p.id DESC LIMIT ? OFFSET ?', [...values,String(pageSize),String((page-1)*pageSize)]);
+  const [[{total}]] = await pool.execute('SELECT COUNT(*) AS total' + from,values);
+  return { rows, pagination: { page, pageSize, total } };
 }
 
-/** 获取订单详情（含卡密） */
+function receipt(order, replayed) {
+  return { order_id: order.id, order_no: order.order_no, amount: order.amount,
+    reserved_until: order.reserved_until, status: order.status, replayed };
+}
+
+// Reservation lifetime and every price / entitlement come from the server.
+// Guest order secrets are generated by the client. Store only their digest.
+async function createOrder(input, operator = null) {
+  const productId = sales.integer(input.product_id, 1, 2147483647, '商品编号');
+  const quantity = sales.integer(input.quantity, 1, operator ? 100 : 10, '购买数量');
+  const id = sales.requestId(input.request_id);
+  const email = sales.text(input.customer_email ?? '', 100, '客户邮箱');
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('客户邮箱格式不正确');
+  if (!operator && (typeof input.buyer_key !== 'string' || !/^[a-f0-9]{64}$/.test(input.buyer_key))) throw new Error('请保存订单查询密钥');
+  const buyerHash = operator ? null : sales.digest(input.buyer_key);
+  const actor = operator?.id ?? null;
+  const hash = sales.digest([productId,quantity,actor,email,buyerHash,input.quote ?? null]);
+  return transaction(async conn => {
+    const [[product]] = await conn.execute('SELECT * FROM products WHERE id=? FOR UPDATE',[productId]);
+    if (!product) throw new Error('商品不存在');
+    const [[app]] = await conn.execute('SELECT owner_id,status FROM apps WHERE id=? FOR UPDATE',[product.app_id]);
+    if (operator) sales.owns(app,operator);
+    const [[prior]] = await conn.execute('SELECT * FROM orders WHERE request_id=? FOR UPDATE',[id]);
+    if (prior) {
+      if (prior.request_hash !== hash) throw new Error('同一请求编号不能更改订单内容');
+      return receipt(prior,true);
+    }
+    if (product.status !== 'active' || app?.status !== 'enabled') throw new Error('商品或应用已下架');
+    const [[plan]] = await conn.execute('SELECT * FROM license_plans WHERE id=? FOR UPDATE',[product.plan_id]);
+    const terms = sales.snapshot(product,plan);
+    if (input.quote !== undefined && input.quote !== sales.digest(terms)) throw new Error('商品或方案已变更，请刷新确认');
+    const amount = sales.money(sales.cents(terms.unit_price) * quantity);
+    const [[stock]] = await conn.execute('SELECT ' + held + ' AS reserved FROM products p WHERE p.id=?',[productId]);
+    if (product.stock !== -1 && product.sold_count + quantity + Number(stock.reserved) > product.stock) throw new Error('库存不足');
+    await sales.reserveCapacity(conn,app.owner_id,quantity);
+    const [result] = await conn.execute(
+      'INSERT INTO orders (order_no,product_id,app_id,plan_id,quantity,amount,customer_email,policy_snapshot,reserved_until,request_id,request_hash,buyer_hash,created_by) ' +
+      'VALUES (?,?,?,?,?,?,?,?,NOW()+INTERVAL 30 MINUTE,?,?,?,?)',
+      [generateOrderNo(),productId,product.app_id,plan.id,quantity,amount,email || null,JSON.stringify(terms),id,hash,buyerHash,actor]);
+    const [[order]] = await conn.execute('SELECT * FROM orders WHERE id=?',[result.insertId]);
+    return receipt(order,false);
+  });
+}
+
+async function lockOrder(conn,id,operator) {
+  const [[order]] = await conn.execute('SELECT * FROM orders WHERE id=? FOR UPDATE',[id]);
+  if (!order) throw new Error('订单不存在');
+  const [[product]] = await conn.execute('SELECT * FROM products WHERE id=? FOR UPDATE',[order.product_id]);
+  const [[app]] = await conn.execute('SELECT owner_id,status FROM apps WHERE id=? FOR UPDATE',[order.app_id]);
+  sales.owns(app,operator);
+  if (!product || product.app_id !== order.app_id) throw new Error('商品与订单不匹配');
+  if (app.owner_id) await conn.execute('SELECT id FROM admins WHERE id=? FOR UPDATE',[app.owner_id]);
+  return {order,product,app};
+}
+
+async function recordEntry(conn,order,kind,amount,reference,operator,note = '') {
+  if (sales.cents(amount) !== sales.cents(order.amount)) throw new Error('登记金额与订单金额不符');
+  const ref = sales.text(reference,100,'凭证号',true);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]{2,99}$/.test(ref)) throw new Error('凭证号需为3至100位字母数字及 _ . / -');
+  try {
+    await conn.execute('INSERT INTO sales_ledger (order_id,kind,amount,reference,operator_id,note) VALUES (?,?,?,?,?,?)',
+      [order.id,kind,order.amount,ref,operator.id,sales.text(note,255,'备注')]);
+  } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') throw new Error('该业务或凭证已登记，不能重复入账', {cause: err});
+    throw err;
+  }
+  return ref;
+}
+
+async function fulfillOrder(orderId, payMethod, transactionId, operator, amount) {
+  if (payMethod !== 'manual') throw new Error('仅支持人工确认收款');
+  return transaction(async conn => {
+    const {order,app,product} = await lockOrder(conn,orderId,operator);
+    if (order.status !== 'pending') throw new Error('订单已处理，请查看交付记录');
+    if (app.status !== 'enabled') throw new Error('应用已停用');
+    const terms = sales.json(order.policy_snapshot);
+    if (!terms) throw new Error('旧订单没有购买快照，请核对原约定后取消并重新建单');
+    sales.integer(order.quantity,1,100,'发卡数量');
+    if (order.plan_id !== terms.plan_id || sales.cents(terms.unit_price) * order.quantity !== sales.cents(order.amount)) throw new Error('订单快照不一致');
+    if (product.stock !== -1 && product.sold_count + order.quantity > product.stock) throw new Error('库存不足');
+    const ref = await recordEntry(conn,order,'receipt',amount,transactionId,operator);
+    const [updated] = await conn.execute(
+      "UPDATE orders SET status='fulfilled',pay_method='manual',pay_transaction_id=?,paid_at=NOW(),fulfilled_at=NOW() WHERE id=? AND reserved_until>NOW()",
+      [ref, order.id]);
+    if (!updated.affectedRows) throw new Error('订单已过期，请重新下单');
+    const cards = await cardService.createCards(order.app_id,order.quantity,terms.card_type,terms.unit_price,
+      terms.duration_value,'订单 ' + order.order_no,'',app.owner_id,conn,{orderId:order.id,policy:terms});
+    const [links] = await conn.execute('INSERT INTO order_cards (order_id,card_id) SELECT ?,id FROM cards WHERE issued_order_id=?',
+      [order.id,order.id]);
+    if (links.affectedRows !== order.quantity) throw new Error('订单交付关联不完整');
+    await conn.execute('UPDATE products SET sold_count=sold_count+? WHERE id=?',[order.quantity,order.product_id]);
+    return {order_no:order.order_no,cards};
+  });
+}
+
+const projection = "o.id,o.order_no,o.product_id,o.app_id,o.plan_id,o.quantity,o.amount,o.status,o.pay_method,o.pay_transaction_id," +
+  "o.customer_email,o.created_at,o.paid_at,o.fulfilled_at,o.reserved_until,o.policy_snapshot,o.created_by," +
+  "IF(o.status='pending' AND o.reserved_until<=NOW(),'expired',o.status) AS effective_status," +
+  "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(o.policy_snapshot,'$.product_name')),p.name) AS product_name,a.app_name";
+const sources = ' FROM orders o JOIN products p ON p.id=o.product_id JOIN apps a ON a.id=o.app_id';
+async function getList(filters = {},page = 1,pageSize = 20) {
+  const conds = ['1=1'];
+  const values = [];
+  for (const [key,column] of [['owner_id','a.owner_id'],['order_no','o.order_no'],['app_id','o.app_id']]) {
+    if (filters[key] != null) { conds.push(column+'=?'); values.push(filters[key]); }
+  }
+  if (filters.status === 'expired') conds.push("o.status='pending' AND o.reserved_until<=NOW()");
+  else if (filters.status === 'pending') conds.push("o.status='pending' AND (o.reserved_until>NOW() OR o.reserved_until IS NULL)");
+  else if (filters.status) { conds.push('o.status=?'); values.push(filters.status); }
+  const from = sources + ' WHERE ' + conds.join(' AND ');
+  const [rows] = await pool.execute('SELECT '+projection+from+' ORDER BY o.id DESC LIMIT ? OFFSET ?',
+    [...values,String(pageSize),String((page-1)*pageSize)]);
+  const [[{total}]] = await pool.execute('SELECT COUNT(*) AS total'+from,values);
+  return {rows,pagination:{page,pageSize,total}};
+}
+
 async function getById(orderId) {
-  const [orders] = await pool.execute(
-    `SELECT o.*, p.name AS product_name, a.app_name
-     FROM orders o
-     LEFT JOIN products p ON p.id = o.product_id
-     LEFT JOIN apps a ON a.id = o.app_id
-     WHERE o.id = ?`, [orderId]
-  );
-  if (orders.length === 0) return null;
-  const order = orders[0];
-  const [cards] = await pool.execute(
-    `SELECT c.id, c.card_suffix, c.card_type, c.status, c.is_activated
-     FROM order_cards oc JOIN cards c ON c.id = oc.card_id
-     WHERE oc.order_id = ?`, [orderId]
-  );
-  order.cards = cards;
+  const [[order]] = await pool.execute('SELECT '+projection+sources+' WHERE o.id=?',[orderId]);
+  if (!order) return null;
+  [order.cards] = await connCards(pool,orderId);
   return order;
 }
 
-module.exports = { generateOrderNo, getProducts, createOrder, fulfillOrder, getList, getById };
+function connCards(conn,orderId, reveal = false) {
+  return conn.execute(
+    'SELECT c.id,c.card_suffix,c.card_type,c.status,c.is_activated,c.expires_at,c.retired_at,c.retire_reason,c.replacement_for' +
+    (reveal ? ',c.card_ciphertext' : '') + ' FROM order_cards oc JOIN cards c ON c.id=oc.card_id AND c.issued_order_id=oc.order_id WHERE oc.order_id=? ORDER BY c.id',
+    [orderId]);
+}
+
+async function delivery(conn,order) {
+  if (!order || order.status !== 'fulfilled') throw new Error('订单没有可查看的交付');
+  const [rows] = await connCards(conn,order.id,true);
+  const active = rows.filter(c => !c.retired_at);
+  if (active.length !== order.quantity) throw new Error('交付记录不完整，请联系管理员');
+  return active.map(c => ({id:c.id,card:decryptCard(c.card_ciphertext),expires_at:c.expires_at,status:c.status}));
+}
+
+module.exports = {generateOrderNo, getProducts, createOrder, fulfillOrder, getList, getById, lockOrder, recordEntry, delivery};

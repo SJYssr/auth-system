@@ -9,6 +9,7 @@ if (!/^auth_system_acceptance_/.test(process.env.DB_NAME || '')) {
 }
 const pool = require('../server/src/config/db');
 const offline = require('../server/src/services/offlineAuthService');
+const orderService = require('../server/src/services/orderService');
 const licenses = require('../server/src/services/licenseService');
 const cardCrypto = require('../server/src/utils/cardCrypto');
 const sessions = require('../server/src/services/adminSessionService');
@@ -89,12 +90,12 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
       const r = await http('/api/admin/apps', tokens[i], 'POST', { app_name: `commercial_${suffix}_${i}` });
       assert.equal(r.success, true);
       appIds.push(r.data.id); softids.push(r.data.softid);
-      const p = await http('/api/admin/license-plans', tokens[i], 'POST', { app_id: r.data.id, name: '30 day plan', duration_type: 'days', duration_value: 30 });
+      const p = await http('/api/admin/license-plans', tokens[i], 'POST', { app_id: r.data.id, name: '30 day plan', duration_type: 'days', duration_value: 30, transfer_limit: 10 });
       assert.equal(p.success, true); plans.push(p.data.id);
       const [product] = await pool.execute('INSERT INTO products (app_id, plan_id, name, price, stock) VALUES (?, ?, ?, 10, 1)', [appIds[i], plans[i], `product_${suffix}_${i}`]);
       products.push(product.insertId);
-      const [order] = await pool.execute('INSERT INTO orders (order_no, product_id, app_id, plan_id, quantity, amount) VALUES (?, ?, ?, ?, 1, 10)', [`order_${suffix}_${i}`, products[i], appIds[i], plans[i]]);
-      orderIds.push(order.insertId);
+      const order = await orderService.createOrder({ product_id: products[i], quantity: 1, request_id: 'sale_' + suffix + i }, { id:admin.id, is_superuser:0 });
+      orderIds.push(order.order_id);
     }
     let r = await http('/api/public/init', tokens[0]);
     check('initialization does not leak other owner apps or counts', () => { assert.deepEqual(r.data.apps.map(a => a.id), [appIds[0]]); assert.equal(r.data.stats.total_apps, 1); assert.equal('setup_token' in r.data.website, false); });
@@ -113,15 +114,16 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
     r = await http(`/api/admin/orders/${orderIds[1]}/fulfill`, tokens[0], 'POST', {});
     check('cross-owner fulfillment denied', () => assert.equal(r.status, 403));
 
+    const payment = { amount:'10.00', transaction_id:'merchant_'+suffix };
     // Deliberately fail after card insertion to prove the whole transaction rolls back.
     await pool.query("CREATE TRIGGER acceptance_fail_delivery BEFORE INSERT ON order_cards FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'acceptance forced failure'");
     try {
-      r = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', {});
+      r = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', payment);
       const [[counts]] = await pool.execute('SELECT (SELECT COUNT(*) FROM cards WHERE app_id = ?) AS cards, (SELECT status FROM orders WHERE id = ?) AS status, (SELECT sold_count FROM products WHERE id = ?) AS sold', [appIds[0], orderIds[0], products[0]]);
       check('delivery failure rolls back cards, order and stock', () => { assert.equal(r.success, false); assert.equal(counts.cards, 0); assert.equal(counts.status, 'pending'); assert.equal(counts.sold, 0); });
     } finally { await pool.query('DROP TRIGGER acceptance_fail_delivery'); }
 
-    const fulfilled = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', {});
+    const fulfilled = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', payment);
     check('owner fulfills purchased plan', () => { assert.equal(fulfilled.success, true); assert.equal(fulfilled.data.cards.length, 1); });
     const [[card]] = await pool.execute('SELECT c.* FROM order_cards oc JOIN cards c ON c.id = oc.card_id WHERE oc.order_id = ? AND c.app_id = ?', [orderIds[0], appIds[0]]);
     check('delivered card retains owner, plan duration and order relation', () => {
@@ -131,11 +133,10 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
       assert.equal(card.card, null);
       assert.equal(card.card_hash, cardCrypto.hashCard(fulfilled.data.cards[0]));
     });
-    r = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', {});
+    r = await http(`/api/admin/orders/${orderIds[0]}/fulfill`, tokens[0], 'POST', payment);
     check('duplicate fulfillment cannot issue more cards', () => assert.equal(r.success, false));
-    const [nextOrder] = await pool.execute('INSERT INTO orders (order_no, product_id, app_id, plan_id, quantity, amount) VALUES (?, ?, ?, ?, 1, 10)', [`order_${suffix}_next`, products[0], appIds[0], plans[0]]);
-    r = await http(`/api/admin/orders/${nextOrder.insertId}/fulfill`, tokens[0], 'POST', {});
-    check('stock exhausted cannot issue more cards', () => assert.equal(r.success, false));
+    await assert.rejects(orderService.createOrder({ product_id: products[0], quantity: 1, request_id: 'next_' + suffix }, {id:adminIds[0],is_superuser:0}),/库存不足/);
+    check('stock exhausted prevents another reservation', () => {});
 
     const loginBody = { Softid: softids[0], Card: fulfilled.data.cards[0], Mac: 'device-a' };
     await pool.query("CREATE TRIGGER acceptance_fail_license BEFORE INSERT ON licenses FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'acceptance license failure'");
@@ -147,19 +148,23 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
       });
     } finally { await pool.query('DROP TRIGGER acceptance_fail_license'); }
     r = await http('/login', null, 'POST', loginBody);
-    const signed = r.license, firstToken = r.token;
+    const firstToken = r.token;
+    assert.equal(r.license, null, 'purchased online plan cannot inherit offline access');
     const [[activatedLicense]] = await pool.execute('SELECT * FROM licenses WHERE card_id = ?', [card.id]);
     const [[firstBinding]] = await pool.execute('SELECT COUNT(*) AS cnt FROM license_device_bindings WHERE license_id = ? AND unbound_at IS NULL', [activatedLicense.id]);
-    check('activation atomically persists one license and binding', () => { assert.equal(firstBinding.cnt, 1); assert.equal(activatedLicense.device_id, loginBody.Mac); assert.equal(signed.license.license_id, String(activatedLicense.id)); });
-    check('first activation issues bounded signed offline credential', () => {
+    check('activation atomically persists one license and binding', () => { assert.equal(firstBinding.cnt, 1); assert.equal(activatedLicense.device_id, loginBody.Mac); assert.equal(activatedLicense.plan_id,plans[0]); });
+    const [legacyCode] = await require('../server/src/services/cardService').createCards(appIds[1],1,'天卡',0,1,'','',adminIds[1]);
+    const plainCard = await http('/login', null, 'POST', { Softid: softids[1], Card: legacyCode, Mac: 'device-a' });
+    const signed = plainCard.license;
+    check('ordinary card first activation issues bounded signed offline credential', () => {
       assert.ok(firstToken); assert.ok(signed);
-      assert.ok(offline.isLicenseValid(signed.license, signed.signature, offline.getPublicKeyBase64(), { app_id: appIds[0], device_id: 'device-a' }));
+      assert.ok(offline.isLicenseValid(signed.license, signed.signature, offline.getPublicKeyBase64(), { app_id: appIds[1], device_id: 'device-a' }));
       assert.ok(Date.parse(signed.license.expires_at) <= Date.now() + 2 * 3600000);
     });
     const [[activated]] = await pool.execute('SELECT expires_at FROM cards WHERE id = ?', [card.id]);
     check('activation uses purchased 30 day duration', () => assert.ok(activated.expires_at.getTime() > Date.now() + 29 * 86400000));
     r = await http('/login', null, 'POST', loginBody);
-    check('same-device login rotates token and also returns credential', () => { assert.ok(r.license); assert.notEqual(r.token, firstToken); });
+    check('same-device login rotates token and preserves online terms', () => { assert.equal(r.license,null); assert.notEqual(r.token, firstToken); });
     const token = r.token;
     r = await http('/heartbeat', null, 'POST', { Softid: softids[0], Card: loginBody.Card, Token: firstToken });
     check('old token cannot heartbeat after rotation', () => assert.equal(r.errcode, '-1002'));
@@ -337,9 +342,14 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
     await licenses.setDeviceBlacklist(loginBody.Mac, false);
     r = await sessionRequest('/heartbeat', currentToken);
     check('removing device blacklist does not revive old token', () => assert.equal(r.errcode, '-1002'));
-    await http(devicePath, tokens[0], 'DELETE');
-    const [[removed]] = await pool.execute('SELECT (SELECT COUNT(*) FROM licenses WHERE card_id = ?) AS licenses, (SELECT COUNT(*) FROM license_device_bindings WHERE license_id = ?) AS bindings', [card.id, license.id]);
-    r = await http('/login', null, 'POST', loginBody);
+    const paidDelete = await http(devicePath, tokens[0], 'DELETE');
+    assert.equal(paidDelete.success,false);
+    assert.equal((await orderService.getById(orderIds[0])).cards.length,1);
+    check('paid card cannot be deleted or orphan its delivery record', () => {});
+    const [[ordinary]] = await pool.execute('SELECT c.id,l.id AS license_id FROM cards c JOIN licenses l ON c.id=l.card_id WHERE c.card_hash=?',[cardCrypto.hashCard(legacyCode)]);
+    assert.equal((await http('/api/admin/cards/'+ordinary.id, tokens[1], 'DELETE')).success,true);
+    const [[removed]] = await pool.execute('SELECT (SELECT COUNT(*) FROM licenses WHERE card_id = ?) AS licenses, (SELECT COUNT(*) FROM license_device_bindings WHERE license_id = ?) AS bindings', [ordinary.id, ordinary.license_id]);
+    r = await http('/login', null, 'POST', { Softid:softids[1], Card:legacyCode, Mac:'device-a' });
     check('card deletion removes live license and bindings and rejects login', () => { assert.equal(removed.licenses, 0); assert.equal(removed.bindings, 0); assert.equal(r.errcode, '-1004'); });
     const manager = await require('../server/src/services/adminService').create({
       username: `rbac_${suffix}`, email: `rbac_${suffix}@example.test`,
@@ -349,7 +359,7 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
     const roles = await http('/api/admin/rbac/roles', managerToken);
     const auditor = roles.data.find(role => role.name === 'auditor');
     const assignment = `/api/admin/rbac/admins/${adminIds[0]}/roles`;
-    const issued = await http('/api/admin/cards/batch', tokens[0], 'POST', { app_id: appIds[0], count: 1 });
+    const issued = await http('/api/admin/cards/batch', tokens[0], 'POST', { request_id:crypto.randomUUID(), app_id: appIds[0], count: 1 });
     const fullCode = issued.data.cards[0].card;
     assert.equal((await http(assignment, managerToken, 'PUT', { role_ids: [auditor.id] })).success, true);
     assert.equal((await http(assignment, managerToken, 'PUT', {})).status, 400);
@@ -357,7 +367,7 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
     check('auditor can read an owned application', () => assert.equal(response.success, true));
     response = await http('/api/admin/apps/' + appIds[0], tokens[0], 'DELETE');
     check('auditor cannot delete an owned application', () => assert.equal(response.status, 403));
-    response = await http('/api/admin/cards/batch', tokens[0], 'POST', { app_id: appIds[0], count: 1 });
+    response = await http('/api/admin/cards/batch', tokens[0], 'POST', { request_id:crypto.randomUUID(), app_id: appIds[0], count: 1 });
     check('auditor cannot issue cards', () => assert.equal(response.status, 403));
     response = await http('/api/admin/logs', tokens[0]);
     check('auditor reads only own audit records', () => {

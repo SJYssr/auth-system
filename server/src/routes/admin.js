@@ -217,7 +217,7 @@ router.post('/admins/:id/renew', requireSuperuser, async (req, res) => {
     const targetId = parseInt(req.params.id);
     const { duration_days, remark } = req.body;
     if (!duration_days) return res.json(error('请指定续期天数'));
-    const result = await adminService.renewSubscription(targetId, duration_days, req.currentUser.id, remark);
+    const result = await adminService.renewSubscription(targetId, duration_days, req.currentUser.id, remark, req.body.request_id);
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'renew_subscription', module: 'admins', target_type: 'admin', target_id: targetId,
@@ -226,8 +226,7 @@ router.post('/admins/:id/renew', requireSuperuser, async (req, res) => {
     res.json(success(result, '续期成功'));
   } catch (err) {
     console.error('续期管理员:', err.message);
-    const known = ['管理员不存在', '超级管理员无需续期', '续期天数必须为正整数'];
-    res.json(error(known.includes(err.message) ? err.message : '续期失败'));
+    res.json(error(isBusinessError(err) ? err.message : '续期失败'));
   }
 });
 
@@ -467,64 +466,30 @@ router.post('/cards/:id/renew', requirePermission('card:update'), async (req, re
     res.json(success(result, result.replayed ? '该笔续费已处理' : '续费成功'));
   } catch (err) {
     console.error('卡密续费:', err.message);
-    const known = ['续费天数必须为1到3650的整数', '续费请求编号格式不正确', '备注不能超过255字', '卡密不存在',
+    const known = ['续费天数必须为1到3650的整数', '续费请求编号格式不正确', '备注不能超过255字', '卡密不存在', '该订单不允许续费',
       '无权操作该卡密', '同一续费请求编号不能更改内容', '禁用卡密不能续费', '仅支持已激活的限时卡密续费', '授权已封禁或暂停，不能续费'];
     res.json(error(known.includes(err.message) ? err.message : '续费失败'));
   }
 });
 
-// 批量生成卡密
-router.post('/cards/batch', requirePermission('card:create'), async (req, res) => {
+// One request ID follows the same issuance through network retries.
+router.post(['/cards/batch','/cards'], requirePermission('card:create'), async (req, res) => {
   try {
-    const { app_id, count, card_type, price, points, card_remark, card_prefix } = req.body;
-    if (!app_id) return res.json(error('请选择应用'));
-    // 非超管只能在自己创建的应用内发卡
-    const app = await getOwnApp(req, res, app_id);
+    const app = await getOwnApp(req, res, req.body.app_id);
     if (!app) return;
-    // 检查卡密激活数量配额（超管不受限）
-    await adminService.checkCardActivationLimit(req.currentUser.id);
-    const batchCount = Math.min(Math.max(count || 1, 1), 100);
-    const prefix = String(card_prefix || '').slice(0, 20);
-    const cards = await cardService.createCards(app_id, batchCount, card_type || '天卡',
-      price || 0, points || 1, card_remark || '', prefix, req.currentUser.id);
-    await logService.log({
+    const issued = await cardService.issueBatch({
+      ...req.body, count: req.path === '/cards' ? 1 : req.body.count,
+      request_id: req.body.request_id ?? req.get('Idempotency-Key')
+    }, req.currentUser);
+    if (!issued.replayed) await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
-      action: 'batch_create', module: 'cards', target_type: 'card',
-      description: `批量生成 ${cards.length} 张卡密`, ip_address: req.ip
+      action: 'batch_create', module: 'cards', target_type: 'batch', target_id: issued.batch_id,
+      description: '生成卡密 ' + issued.cards.length + ' 张', ip_address: req.ip
     });
-    // 卡号唯一约束冲突重试耗尽时会少发，明确告知实际生成数量
-    const message = cards.length === batchCount
-      ? '生成成功'
-      : `生成成功（请求 ${batchCount} 张，实际生成 ${cards.length} 张，部分卡号生成冲突被跳过）`;
-    res.json(success({ count: cards.length, cards: cards.map(c => ({ card: c })) }, message));
+    res.json(success({ ...issued, count: issued.cards.length, cards: issued.cards.map(card => ({ card })) },
+      issued.replayed ? '已返回原批次' : '生成成功'));
   } catch (err) {
-    console.error('批量生成卡密:', err.message);
-    if (isBusinessError(err)) return res.json(error(err.message));
-    res.json(error('生成卡密失败'));
-  }
-});
-
-router.post('/cards', requirePermission('card:create'), async (req, res) => {
-  try {
-    // 单张生成（返回结构与批量一致：{ count, cards:[{card}] }）
-    const { app_id, card_type, price, points, card_prefix } = req.body;
-    if (!app_id) return res.json(error('请选择应用'));
-    const app = await getOwnApp(req, res, app_id);
-    if (!app) return;
-    // 检查卡密激活数量配额（超管不受限）
-    await adminService.checkCardActivationLimit(req.currentUser.id);
-    const prefix = String(card_prefix || '').slice(0, 20);
-    const cards = await cardService.createCards(app_id, 1, card_type || '天卡', price || 0, points || 1, '', prefix, req.currentUser.id);
-    await logService.log({
-      user_id: req.currentUser.id, username: req.currentUser.username,
-      action: 'create', module: 'cards', target_type: 'card',
-      description: `为应用「${app.app_name}」生成 1 张${card_type || '天卡'}`, ip_address: req.ip
-    });
-    res.json(success({ count: 1, cards: [{ card: cards[0] }] }, '创建成功'));
-  } catch (err) {
-    console.error('创建卡密:', err.message);
-    if (isBusinessError(err)) return res.json(error(err.message));
-    res.json(error('创建卡密失败'));
+    res.json(error(isBusinessError(err) ? err.message : '生成卡密失败'));
   }
 });
 
@@ -570,7 +535,7 @@ router.delete('/cards/:id', requirePermission('card:delete'), async (req, res) =
     res.json(success(null, '删除成功'));
   } catch (err) {
     console.error('删除卡密:', err.message);
-    res.json(error('删除卡密失败'));
+    res.json(error(isBusinessError(err) ? err.message : '删除卡密失败'));
   }
 });
 
@@ -1127,7 +1092,7 @@ router.post('/license-plans', requirePermission('license:manage'), async (req, r
     res.json(success(result, '创建成功'));
   } catch (err) {
     console.error('创建授权方案:', err.message);
-    res.json(error('创建授权方案失败'));
+    res.json(error(isBusinessError(err) ? err.message : '创建授权方案失败'));
   }
 });
 
@@ -1147,7 +1112,7 @@ router.put('/license-plans/:id', requirePermission('license:manage'), async (req
     res.json(success(null, '更新成功'));
   } catch (err) {
     console.error('更新授权方案:', err.message);
-    res.json(error('更新授权方案失败'));
+    res.json(error(isBusinessError(err) ? err.message : '更新授权方案失败'));
   }
 });
 
@@ -1167,7 +1132,7 @@ router.delete('/license-plans/:id', requirePermission('license:manage'), async (
     res.json(success(null, '删除成功'));
   } catch (err) {
     console.error('删除授权方案:', err.message);
-    res.json(error(err.message || '删除授权方案失败'));
+    res.json(error(isBusinessError(err) ? err.message : '删除授权方案失败'));
   }
 });
 
@@ -1375,6 +1340,7 @@ router.get('/products', requirePermission('license:view'), async (req, res) => {
       return res.status(400).json(error('应用ID必须为正整数'));
     }
     if (!req.isSuperuser) filters.owner_id = req.currentUser.id;
+    filters.includeInactive = req.query.include_inactive === '1';
     const result = await orderService.getProducts(filters, page, pageSize);
     res.json(paginated(result.rows, result.pagination));
   } catch (err) {
@@ -1390,6 +1356,7 @@ router.get('/orders', requirePermission('order:view'), async (req, res) => {
     const filters = {};
     if (req.query.status) filters.status = req.query.status;
     if (req.query.order_no) filters.order_no = req.query.order_no;
+    if (req.query.app_id) filters.app_id = req.query.app_id;
     if (!req.isSuperuser) filters.owner_id = req.currentUser.id;
     const result = await orderService.getList(filters, page, pageSize);
     res.json(paginated(result.rows, result.pagination));
@@ -1419,7 +1386,7 @@ router.post('/orders/:id/fulfill', requirePermission('order:fulfill'), async (re
     const [orders] = await pool.execute('SELECT app_id FROM orders WHERE id = ?', [req.params.id]);
     if (!orders.length) return res.json(error('订单不存在'));
     if (!await getOwnApp(req, res, orders[0].app_id)) return;
-    const result = await orderService.fulfillOrder(parseInt(req.params.id), pay_method || 'manual', transaction_id || null, req.currentUser);
+    const result = await orderService.fulfillOrder(parseInt(req.params.id), pay_method || 'manual', transaction_id || null, req.currentUser, req.body.amount);
     await logService.log({
       user_id: req.currentUser.id, username: req.currentUser.username,
       action: 'fulfill_order', module: 'orders', target_type: 'order', target_id: parseInt(req.params.id),
@@ -1428,7 +1395,7 @@ router.post('/orders/:id/fulfill', requirePermission('order:fulfill'), async (re
     res.json(success(result, '发卡成功'));
   } catch (err) {
     console.error('发卡:', err.message);
-    res.json(error(err.message || '发卡失败'));
+    res.json(error(isBusinessError(err) ? err.message : '发卡失败'));
   }
 });
 

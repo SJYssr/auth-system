@@ -281,6 +281,7 @@
 </template>
 
 <script setup>
+import { requestId as createRequestId } from '@/utils/requestId'
 import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime, parseDateTime } from '@/utils/datetime'
 
@@ -507,6 +508,7 @@ const handleViewPlans = async (row) => {
 /** 打开续期弹窗 */
 const handleRenew = (row) => {
   renewForm.id = row.id
+  renewForm.request_id = createRequestId()
   renewForm.username = row.username
   renewForm.current_expires = row.expires_at || null
   renewForm.duration_days = 30
@@ -519,6 +521,7 @@ const handleSaveRenew = async () => {
   try {
     savingRenew.value = true
     const res = await superAdminService.renew(renewForm.id, {
+      request_id: renewForm.request_id,
       duration_days: renewForm.duration_days,
       remark: renewForm.remark
     })

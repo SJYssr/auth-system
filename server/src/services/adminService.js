@@ -264,24 +264,30 @@ async function getPlans(adminId) {
  * @param {number} createdBy - 操作人ID
  * @param {string} remark - 备注
  */
-async function renewSubscription(adminId, durationDays, _createdBy, _remark) {
-  const days = parseInt(durationDays);
-  if (isNaN(days) || days <= 0) throw new Error('续期天数必须为正整数');
-
-  const [rows] = await pool.execute('SELECT id, is_superuser, expires_at FROM admins WHERE id = ?', [adminId]);
-  if (rows.length === 0) throw new Error('管理员不存在');
-  if (rows[0].is_superuser === 1) throw new Error('超级管理员无需续期');
-
-  const now = new Date();
-  const currentExpires = rows[0].expires_at ? new Date(rows[0].expires_at) : null;
-  const base = (currentExpires && currentExpires > now) ? currentExpires : now;
-  const newExpires = new Date(base.getTime() + days * 24 * 60 * 60 * 1000);
-
-  await pool.execute('UPDATE admins SET expires_at = ? WHERE id = ?', [newExpires, adminId]);
-  return { expires_at: newExpires };
+async function renewSubscription(adminId, durationDays, createdBy, remark = '', request) {
+  const sales = require('../utils/sales');
+  const days = sales.integer(durationDays, 1, 3650, '续期天数');
+  const id = sales.requestId(request);
+  const note = sales.text(remark, 255, '备注');
+  return require('../utils/transaction')(async conn => {
+    const [[row]] = await conn.execute('SELECT is_superuser, expires_at FROM admins WHERE id=? FOR UPDATE', [adminId]);
+    if (!row) throw new Error('管理员不存在');
+    if (row.is_superuser) throw new Error('超级管理员无需续期');
+    const [[prior]] = await conn.execute('SELECT * FROM subscription_renewals WHERE admin_id=? AND request_id=?', [adminId, id]);
+    if (prior) {
+      if (prior.duration_days !== days || prior.remark !== note || prior.operator_id !== createdBy) throw new Error('同一续期请求编号不能更改内容');
+      return { expires_at: prior.expires_at, replayed: true };
+    }
+    await conn.execute(
+      'UPDATE admins SET expires_at=DATE_ADD(GREATEST(NOW(), COALESCE(expires_at,NOW())),INTERVAL ? DAY) WHERE id=?',
+      [days, adminId]);
+    const [[current]] = await conn.execute('SELECT expires_at FROM admins WHERE id=?', [adminId]);
+    await conn.execute('INSERT INTO subscription_renewals (admin_id,operator_id,request_id,duration_days,previous_expires_at,expires_at,remark) VALUES (?,?,?,?,?,?,?)',
+      [adminId, createdBy, id, days, row.expires_at, current.expires_at, note]);
+    return { expires_at: current.expires_at, replayed: false };
+  });
 }
 
-/** 检查管理员是否已过期 */
 async function isExpired(adminId) {
   const [rows] = await pool.execute('SELECT expires_at FROM admins WHERE id = ?', [adminId]);
   if (rows.length === 0) return true;
@@ -302,17 +308,9 @@ async function checkAppLimit(adminId, conn = pool) {
   if (count[0].total >= limit) throw new Error(`已达到最大软件数量限制（${limit}个）`);
 }
 
-/** 检查是否超过最大卡密激活数量（超管不受限；使用有效额度） */
-async function checkCardActivationLimit(adminId) {
-  const limit = await getEffectiveLimit(adminId, 'max_card_activations');
-  if (limit === -1) return;
-  const [count] = await pool.execute('SELECT COUNT(*) as total FROM cards WHERE owner_id = ? AND is_activated = 1', [adminId]);
-  if (count[0].total >= limit) throw new Error(`已达到最大卡密激活数量限制（${limit}个）`);
-}
-
 module.exports = {
   changePassword, getList, create, remove, setStatus, updateLimits,
-  isExpired, checkAppLimit, checkCardActivationLimit,
+  isExpired, checkAppLimit,
   getEffectiveLimit, grantPlan, getPlans, renewSubscription,
   DEFAULT_MAX_APPS, DEFAULT_MAX_CARD_ACTIVATIONS
 };

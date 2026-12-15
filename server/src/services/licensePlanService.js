@@ -5,6 +5,21 @@
  * 每个方案定义时长、设备限制、并发限制、离线天数、特性列表等。
  */
 const pool = require('../config/db');
+const { integer, text, maxUnits, types } = require('../utils/sales');
+
+function validate(data, current = {}) {
+  if (data.name !== undefined || !current.id) data.name = text(data.name, 100, '方案名称', true);
+  const type = data.duration_type ?? current.duration_type ?? 'days';
+  if (!types.has(type)) throw new Error('仅支持限时授权');
+  integer(data.duration_value ?? current.duration_value ?? 30, 1, maxUnits[type], '期限');
+  integer(data.renewable ?? current.renewable ?? 1, 0, 1, '续费开关');
+  integer(data.transfer_limit ?? current.transfer_limit ?? 0, 0, 10000, '换绑上限');
+  integer(data.sort_order ?? current.sort_order ?? 0, 0, 100000, '排序');
+  if (data.status !== undefined && !['enabled','disabled'].includes(data.status)) throw new Error('方案状态无效');
+  const features = data.features;
+  if ((data.concurrent_limit ?? 1) !== 1 || (data.device_limit ?? 1) !== 1 || (data.offline_days ?? 0) !== 0 ||
+      (features != null && (!Array.isArray(features) || features.length))) throw new Error('仅支持单设备在线限时授权');
+}
 
 /**
  * 计算方案到期时间
@@ -51,6 +66,7 @@ async function getById(id) {
 
 /** 创建方案 */
 async function create(data) {
+  validate(data);
   const features = Array.isArray(data.features) ? JSON.stringify(data.features) : null;
   const [result] = await pool.execute(
     `INSERT INTO license_plans
@@ -67,6 +83,9 @@ async function create(data) {
 
 /** 更新方案（白名单字段） */
 async function update(id, data) {
+  const current = await getById(id);
+  if (!current) throw new Error('方案不存在');
+  validate(data, current);
   const allowed = ['name', 'duration_type', 'duration_value', 'device_limit',
     'concurrent_limit', 'offline_days', 'features', 'renewable', 'transfer_limit',
     'status', 'sort_order'];
@@ -90,9 +109,12 @@ async function update(id, data) {
 
 /** 删除方案（无关联 License 时允许删除） */
 async function remove(id) {
-  const [refs] = await pool.execute('SELECT COUNT(*) as cnt FROM licenses WHERE plan_id = ?', [id]);
-  if (refs[0].cnt > 0) throw new Error('该方案下存在授权实例，无法删除');
-  await pool.execute('DELETE FROM license_plans WHERE id = ?', [id]);
+  await require('../utils/transaction')(async conn => {
+    await conn.execute('SELECT id FROM license_plans WHERE id=? FOR UPDATE', [id]);
+    const [[refs]] = await conn.execute('SELECT EXISTS(SELECT 1 FROM licenses WHERE plan_id=?) OR EXISTS(SELECT 1 FROM products WHERE plan_id=?) OR EXISTS(SELECT 1 FROM orders WHERE plan_id=?) AS used', [id, id, id]);
+    if (refs.used) throw new Error('该方案已关联商品、订单或授权，请改为停用');
+    await conn.execute('DELETE FROM license_plans WHERE id = ?', [id]);
+  });
 }
 
 module.exports = { planExpiry, getList, getById, create, update, remove };

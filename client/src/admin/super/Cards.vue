@@ -328,6 +328,7 @@
 </template>
 
 <script setup>
+import { requestId as createRequestId } from '@/utils/requestId'
 import { useAppStore } from '@/stores/modules/app'
 import { formatDateTime, parseDateTime } from '@/utils/datetime'
 
@@ -515,6 +516,7 @@ const clearSearch = async () => {
 
 const handleAdd = () => {
   form.value = {
+    request_id: createRequestId(),
     id: null,
     app_id: searchForm.app_id || appId.value,
     count: 1,
@@ -577,6 +579,7 @@ const handleSubmit = async () => {
     } else {
       // 生成：走批量接口（count 控制数量，card_prefix 为卡头）
       const response = await superCardService.batchCreate({
+        request_id: form.value.request_id,
         app_id: form.value.app_id,
         count: form.value.count || 1,
         card_prefix: form.value.card_prefix || '',

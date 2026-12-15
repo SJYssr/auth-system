@@ -30,8 +30,8 @@ async function exercise(mode) {
     const [app] = await pool.execute('INSERT INTO apps (softid, app_name, owner_id) VALUES (?, ?, ?)', [softid, 'Restore acceptance', admin.id]);
     const [plan] = await pool.execute('INSERT INTO license_plans (app_id, name, duration_type, duration_value) VALUES (?, ?, ?, ?)', [app.insertId, 'Monthly', 'days', 30]);
     const [product] = await pool.execute('INSERT INTO products (app_id, plan_id, name, price, stock) VALUES (?, ?, ?, ?, ?)', [app.insertId, plan.insertId, 'License', 29, 2]);
-    const order = await orders.createOrder({ product_id: product.insertId, quantity: 1 });
-    const delivery = await orders.fulfillOrder(order.order_id, 'manual', null, { id: admin.id, is_superuser: 1 });
+    const order = await orders.createOrder({ product_id: product.insertId, quantity: 1, request_id: 'restore-drill-id' }, { id: admin.id, is_superuser: 1 });
+    const delivery = await orders.fulfillOrder(order.order_id, 'manual', 'restore-payment', { id: admin.id, is_superuser: 1 }, '29.00');
     await login(softid, delivery.cards[0], device);
     return;
   }

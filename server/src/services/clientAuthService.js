@@ -4,7 +4,7 @@
  */
 const pool = require('../config/db');
 const crypto = require('crypto');
-const { effectiveLimit } = require('../utils/quota');
+const { reserveCapacity } = require('../utils/sales');
 const semver = require('../utils/semver');
 const webhookService = require('./webhookService');
 const cardCrypto = require('../utils/cardCrypto');
@@ -75,7 +75,7 @@ async function cardLogin(softid, card, mac, version, ip) {
 
     // 行锁查卡密（通过 HMAC 哈希查询，不明文查找）
     const [cards] = await conn.execute(
-      'SELECT id, app_id, card_ciphertext, status, is_activated, points, card_type, mac, expires_at, token_expires_at, login_count, token, version, owner_id ' +
+      'SELECT id, app_id, card_ciphertext, status, quota_reserved, policy_snapshot, retired_at, is_activated, points, card_type, mac, expires_at, token_expires_at, login_count, token, version, owner_id ' +
       'FROM cards WHERE card_hash = ? AND app_id = ? FOR UPDATE',
       [cardCrypto.hashCard(card), app.id]
     );
@@ -83,35 +83,15 @@ async function cardLogin(softid, card, mac, version, ip) {
     const cardData = cards[0];
 
     // 检查卡密状态
-    if (cardData.status !== 'enabled') throw new Error('-1006'); // 卡密已禁用
+    if (cardData.status !== 'enabled' || cardData.retired_at) throw new Error('-1006'); // 卡密已禁用
 
     const now = new Date();
     let token;
     let effectiveExpiresAt = cardData.expires_at;
 
     if (cardData.is_activated === 0) {
-      // 首次激活：校验生成者管理员的激活配额（含临时套餐，超管/历史数据不受限）
-      if (cardData.owner_id) {
-        // FOR UPDATE 锁住 owner 行：并发首激同 owner 的多张卡时在此串行化，
-        // 避免「快照读 COUNT 后双双通过配额检查」的竞态
-        const [owner] = await conn.execute(
-          `SELECT a.is_superuser, a.max_card_activations,
-           COALESCE((SELECT SUM(delta) FROM admin_plans p WHERE p.admin_id = a.id AND p.type = 'max_card_activations'
-             AND p.effective_at <= NOW() AND (p.expires_at IS NULL OR p.expires_at > NOW())), 0) AS plan_delta
-           FROM admins a WHERE a.id = ? FOR UPDATE`,
-          [cardData.owner_id]
-        );
-          if (owner.length > 0 && owner[0].is_superuser !== 1 && owner[0].max_card_activations !== -1) {
-            const limit = effectiveLimit(owner[0].max_card_activations, owner[0].plan_delta);
-            const [cnt] = await conn.execute(
-              'SELECT COUNT(*) as total FROM cards WHERE owner_id = ? AND is_activated = 1',
-              [cardData.owner_id]
-            );
-            if (cnt[0].total >= limit) {
-              throw new Error('-1012'); // 管理员激活配额已满
-            }
-          }
-      }
+      // 已售卡在下单时预留，直接发卡在同一发卡事务预留。仅旧库存需在首激抢占额度。
+      if (!cardData.quota_reserved) await reserveCapacity(conn, cardData.owner_id, 1, true);
       // 首次激活
       token = generateToken();
       const expiresAt = expireTime(cardData.card_type, cardData.points, now);
@@ -177,7 +157,7 @@ async function cardLogin(softid, card, mac, version, ip) {
     }, mac);
 
     // 旧版卡密未配置离线策略时只提供在线授权。离线窗口与卡密到期取较早值。
-    const licenseCredential = offlineAuthService.issueCardLicense({
+    const licenseCredential = cardData.policy_snapshot ? null : offlineAuthService.issueCardLicense({
       license_id: String(license.id), app_id: app.id, device_id: mac,
       expires_at: license.expires_at && effectiveExpiresAt
         ? new Date(Math.min(new Date(license.expires_at).getTime(), new Date(effectiveExpiresAt).getTime()))

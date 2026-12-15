@@ -88,7 +88,7 @@ async function cleanup() {
     record('超管创建应用', r.data?.success === true && !!r.data.data?.softid, JSON.stringify(r.data).slice(0, 80));
     appId = r.data?.data?.id; softid = r.data?.data?.softid;
 
-    r = await j('POST', '/api/admin/cards/batch', { app_id: appId, count: 3, card_type: '天卡', points: 1 }, superAuth);
+    r = await j('POST', '/api/admin/cards/batch', { request_id: crypto.randomUUID(), app_id: appId, count: 3, card_type: '天卡', points: 1 }, superAuth);
     const cards = (r.data?.data?.cards || []).map(c => c.card);
     record('批量生成3张卡密', r.data?.success === true && cards.length === 3, JSON.stringify(r.data).slice(0, 80));
     const [c1, c2] = cards;
@@ -156,7 +156,7 @@ async function cleanup() {
     record('应用恢复后有效会话可续期', r.data?.result === '1');
 
     // ===== 过期卡拦截：expires_at 已过的卡，未过期会话也不能续命（-1005） =====
-    r = await j('POST', '/api/admin/cards/batch', { app_id: appId, count: 1, card_type: '天卡', points: 1 }, superAuth);
+    r = await j('POST', '/api/admin/cards/batch', { request_id: crypto.randomUUID(), app_id: appId, count: 1, card_type: '天卡', points: 1 }, superAuth);
     const expCard = r.data?.data?.cards?.[0]?.card;
     r = await j('POST', '/login', { Softid: softid, Card: expCard, Mac: MAC_A });
     const expToken = r.data?.token;
@@ -252,9 +252,15 @@ async function cleanup() {
     normalSoftid = r.data?.data?.softid;
     record('普通管理员创建自己的应用', r.data?.success === true && !!normalAppId);
 
-    r = await j('POST', '/api/admin/cards/batch', { app_id: normalAppId, count: 3, card_type: '小时卡', points: 1 }, normalAuth);
+    r = await j('POST', '/api/admin/cards/batch', { request_id: crypto.randomUUID(), app_id: normalAppId, count: 3, card_type: '小时卡', points: 1 }, normalAuth);
+    record('超出剩余额度的批次在发卡前拒绝', r.data?.success === false && r.data.message.includes('额度'));
+    r = await j('POST','/api/admin/cards/batch',{ request_id:crypto.randomUUID(),app_id:normalAppId,count:2,card_type:'小时卡',points:1 },normalAuth);
     const normCards = (r.data?.data?.cards || []).map(c => c.card);
-    record('普通管理员生成3张卡', normCards.length === 3);
+    record('普通管理员生成2张已预留的卡', normCards.length === 2);
+    // Pre-upgrade inventory has no reservation. Assign such a card to the same owner.
+    const used = await j('POST','/api/admin/cards/batch',{ request_id:crypto.randomUUID(),app_id:appId,count:1,card_type:'天卡',points:1 },superAuth);
+    normCards.push(used.data.data.cards[0].card);
+    await db.execute('UPDATE cards SET quota_reserved=0,app_id=?,owner_id=(SELECT id FROM admins WHERE username=?) WHERE batch_id=?',[normalAppId,NORMAL,used.data.data.batch_id]);
 
     r = await j('POST', '/login', { Softid: normalSoftid, Card: normCards[0], Mac: MAC_A });
     record('普通管理员第1张卡激活', !!r.data?.token, JSON.stringify(r.data).slice(0, 60));

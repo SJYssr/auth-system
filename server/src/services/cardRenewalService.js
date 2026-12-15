@@ -24,6 +24,9 @@ async function renew(cardId, { duration_days, request_id, remark = '' }, operato
     if (card.status !== 'enabled') throw new Error('禁用卡密不能续费');
     if (!card.is_activated || !card.expires_at) throw new Error('仅支持已激活的限时卡密续费');
     const license = await licenseService.ensureForCard(conn, card);
+    const purchased = require('../utils/sales').json(card.policy_snapshot);
+    const policy = purchased || (license.plan_id && (await conn.execute('SELECT renewable FROM license_plans WHERE id=?', [license.plan_id]))[0][0]);
+    if ((purchased || license.plan_id) && policy?.renewable !== 1) throw new Error('该订单不允许续费');
     if (['banned', 'suspended'].includes(license.status)) throw new Error('授权已封禁或暂停，不能续费');
     const previous = new Date(card.expires_at);
     const expires = new Date(Math.max(previous.getTime(), card.database_now.getTime()) + duration_days * 86400000);

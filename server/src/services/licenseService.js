@@ -1,5 +1,6 @@
 /** Single-device card authorization lifecycle. All mutations lock card -> license. */
 const pool = require('../config/db');
+const { json } = require('../utils/sales');
 
 const sameDevice = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const validDevice = value => typeof value === 'string' && value.length > 0 && value.length <= 128;
@@ -14,11 +15,13 @@ async function ensureForCard(conn, card) {
   if (!card.is_activated) return null;
   const status = card.status !== 'enabled' ? 'banned'
     : card.expires_at && new Date(card.expires_at) <= new Date() ? 'expired' : 'active';
+  const policy = json(card.policy_snapshot);
+  const planId = policy?.plan_id ?? null;
   const [result] = await conn.execute(
-    'INSERT INTO licenses (app_id, card_id, device_id, status, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
-    [card.app_id, card.id, card.mac || null, status, card.activated_at || new Date(), card.expires_at || null]
+    'INSERT INTO licenses (app_id, card_id, plan_id, device_id, status, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [card.app_id, card.id, planId, card.mac || null, status, card.activated_at || new Date(), card.expires_at || null]
   );
-  const license = { id: result.insertId, app_id: card.app_id, card_id: card.id, plan_id: null,
+  const license = { id: result.insertId, app_id: card.app_id, card_id: card.id, plan_id: planId,
     device_id: card.mac || null, status, expires_at: card.expires_at || null, features: null };
   if (card.mac) await conn.execute('INSERT INTO license_device_bindings (license_id, device_id) VALUES (?, ?)', [license.id, card.mac]);
   return license;
@@ -100,8 +103,9 @@ async function changeCardDevice(cardId, oldDeviceId, newDeviceId, operator, reas
     const license = await ensureForCard(conn, card);
     if (license.status !== 'active' || (license.expires_at && new Date(license.expires_at) <= new Date())) return { ok: false, reason: 'not_active' };
     if (!sameDevice(card.mac, oldDeviceId) || !sameDevice(license.device_id, oldDeviceId)) return { ok: false, reason: 'stale_device' };
-    if (license.plan_id) {
-      const [[plan]] = await conn.execute('SELECT transfer_limit FROM license_plans WHERE id = ?', [license.plan_id]);
+    const purchased = json(card.policy_snapshot);
+    if (purchased || license.plan_id) {
+      const plan = purchased || (await conn.execute('SELECT transfer_limit FROM license_plans WHERE id = ?', [license.plan_id]))[0][0];
       if (!plan || plan.transfer_limit === 0) return { ok: false, reason: 'transfer_not_allowed' };
       const [[history]] = await conn.execute('SELECT COUNT(*) AS cnt FROM device_binding_history WHERE license_id = ? AND created_at > NOW() - INTERVAL 30 DAY', [license.id]);
       if (history.cnt >= plan.transfer_limit) return { ok: false, reason: 'transfer_limit_reached' };

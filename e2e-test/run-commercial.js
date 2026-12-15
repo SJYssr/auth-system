@@ -32,6 +32,15 @@ let created = false;
     if (!ready) throw new Error('Disposable MySQL failed readiness check');
     const port = Number(docker(['port', name, '3306/tcp']).split(':').pop());
     const databaseEnv = { ...process.env, DB_HOST: '127.0.0.1', DB_PORT: String(port), DB_USER: 'root', DB_PASSWORD: password, DB_NAME: dbName };
+    for (const suite of ['integrity']) {
+      const testDb = 'auth_system_acceptance_' + crypto.randomBytes(5).toString('hex');
+      const input = fs.readFileSync(path.join(__dirname, '../server/schema.sql'), 'utf8').replaceAll('`auth-system`', '`' + testDb + '`');
+      docker(['exec', '-i', name, 'sh', '-c', 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --default-character-set=utf8mb4'], { input });
+      const result = spawnSync(process.execPath, [path.join(__dirname, 'test-' + suite + '.js')], {
+        stdio: 'inherit', env: { ...databaseEnv, DB_NAME: testDb }
+      });
+      if (result.status !== 0) throw new Error(suite + ' acceptance failed');
+    }
     if (process.env.E2E_LEGACY_SCHEMA === '1') {
       const historical = spawnSync('git', ['show', 'v1.2.0:server/schema.sql'], { cwd: __dirname, encoding: 'utf8' });
       if (historical.status !== 0) throw new Error('Legacy migration acceptance requires the v1.2.0 git tag');
