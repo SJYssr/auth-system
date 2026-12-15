@@ -163,3 +163,21 @@ WHERE id = 1;
 | 卡密登录返回 `-1009` 且频繁出现 | 根路径 `/login` 有 10 次/分钟/IP 限流，NAT 后大量用户共用出口 IP 时需调大 `index.js` 中的限流参数 |
 | 时间显示差 8 小时 | 连接池固定 `timezone: '+08:00'`，数据库服务器时区需一致 |
 | 容器 unhealthy | `docker compose logs app` 查看启动日志；多为数据库凭据或网络不通 |
+
+## 存量库预检和恢复
+
+发布时把构建提交号写入 APP_REVISION，按域名、反向代理、监听进程、数据库和迁移版本逐项核对。GET /live 只验证进程，GET /health 会解密数据库中的密钥校验记录，返回所配置的 revision。建议仅在管理网络采集业务状态。显式配置 CORS_ORIGINS，公网 IP 探测默认关闭。
+
+升级前先在隔离环境还原备份并停旧版写入。000 为老九表安装补齐分类、文档、验证码、限流、Webhook 和到期提醒，012b 在 013 前按实际授权设备字段对齐排序规则。超过 128 字符的历史已绑定设备需要人工处理。已完成 016 的安装先验证既有密文，然后建立 021 的独立随机挑战。以后每次启动校验，不匹配时不接受业务请求。升级到生产前保留至少 32 字符的原 CARD_PEPPER 及原签名私钥。旧密钥过短时须先在副本完成密钥迁移验证，禁止直接换值或删除校验记录。DDL 会隐式提交，版本回退需同时恢复升级前数据库及配套密钥。
+
+## 加密异地副本
+
+在能只读访问快照目录的备份机安装 restic，提前初始化独立的异地仓库。配置 BACKUP_PATH、RESTIC_REPOSITORY、RESTIC_PASSWORD_FILE 和 BACKUP_SOURCE_ID（该部署特有的固定名称）。密码文件应仅允许备份账号读取，另行保管恢复用的密钥，生产账号宜仅有追加权限。备份脚本不会初始化或清理异地仓库。
+
+```bash
+bash server/scripts/offsite-backup.sh upload
+bash server/scripts/offsite-backup.sh check
+bash server/scripts/offsite-backup.sh restore /secure/restore.sql.gz
+```
+
+每次本地备份成功后让备份机执行 upload，校验写入数据与本地文件完全一致。接入进程退出码告警，定期执行 check 及异机 restore。恢复命令只生成新文件。先导入隔离实例，使用匹配密钥验证订单、库存、登录和心跳，再考虑切换。记录最后成功业务时间和实际恢复用时，与约定的 RPO / RTO 对比。参考 [restic 备份说明](https://restic.readthedocs.io/en/stable/040_backup.html)。

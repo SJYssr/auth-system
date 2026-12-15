@@ -120,10 +120,6 @@ function buildAllowedOrigins(publicIp) {
 (async () => {
   const pool = require('./config/db');
 
-  // 首次启动引导：从环境变量创建初始超管（admins 为空时）
-  const { bootstrapFromEnv } = require('./utils/bootstrap');
-  await bootstrapFromEnv();
-
   // 卡密加密 Pepper 检查
   const { ensurePepper } = require('./utils/cardCrypto');
   ensurePepper();
@@ -136,11 +132,15 @@ function buildAllowedOrigins(publicIp) {
   const { runMigrations } = require('./utils/migrationRunner');
   await runMigrations();
 
+  // 首次启动引导：从环境变量创建初始超管（admins 为空时）
+  const { bootstrapFromEnv } = require('./utils/bootstrap');
+  await bootstrapFromEnv();
+
   // CORS 允许源：环境变量与本地开发源即刻生效；公网 IP 探测改为后台执行，
   // 不再阻塞启动（离线/内网环境最多拖慢 12s），探测完成后追加进同一数组
   const allowedOrigins = buildAllowedOrigins(null);
   console.log(`CORS 允许的源: ${allowedOrigins.join(', ')}`);
-  detectPublicIp()
+  if (process.env.DETECT_PUBLIC_IP === 'true') detectPublicIp()
     .then((publicIp) => {
       if (!publicIp) return console.log('未能自动检测公网IP，使用环境变量配置');
       console.log(`检测到公网IP: ${publicIp}`);
@@ -221,22 +221,24 @@ function buildAllowedOrigins(publicIp) {
 
   // 健康检查（必须注册在 SPA fallback 的 app.get('*') 之前，否则会被其拦截导致请求挂起）。
   // 附带数据库连通性探测：Docker healthcheck 依赖本接口，DB 挂掉时返回 503 而非假健康
-  app.get('/health', async (req, res) => {    const pad = n => String(n).padStart(2, '0');
+  app.get('/live', (_req, res) => res.json({ status: 'ok' }));
+  app.get('/health', async (req, res) => {
+    const pad = n => String(n).padStart(2, '0');
     const now = new Date();
     const localTime = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-    let db = 'ok';
+    let timer;
     try {
-      // 3 秒兜底：DB 不可达时 pool 获取连接默认要等 connectTimeout(10s)，不能拖住 healthcheck
       await Promise.race([
-        pool.query('SELECT 1'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('DB探测超时')), 3000))
+        require('./utils/storageKey').checkKey(pool),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('业务探测超时')), 3000); })
       ]);
+      res.json({ status: 'ok', db: 'ok', time: localTime, revision: process.env.APP_REVISION || 'unknown' });
     } catch (err) {
-      db = 'down';
-      console.error('健康检查数据库探测失败:', err.message);
+      console.error('健康检查失败:', err.message);
+      res.status(503).json({ status: 'degraded', db: 'unavailable', time: localTime });
+    } finally {
+      clearTimeout(timer);
     }
-    if (db === 'down') return res.status(503).json({ status: 'degraded', db, time: localTime });
-    res.json({ status: 'ok', db, time: localTime });
   });
 
   // Prometheus metrics 端点（HTTP QPS / P95 延迟 / 登录失败 / 卡密激活 / webhook 状态）
@@ -342,7 +344,7 @@ function buildAllowedOrigins(publicIp) {
   });
 
   // 启动
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, process.env.BIND_HOST || '0.0.0.0', () => {
     console.log(`卡密授权系统后端已启动，端口: ${PORT}`);
     console.log(`客户端API: http://localhost:${PORT}/`);
     console.log(`前台API:   http://localhost:${PORT}/api/public/`);
@@ -400,4 +402,7 @@ function buildAllowedOrigins(publicIp) {
     console.error('未捕获异常:', err);
     shutdown('uncaughtException');
   });
-})();
+})().catch(err => {
+  console.error('服务启动失败:', err.message);
+  process.exit(1);
+});

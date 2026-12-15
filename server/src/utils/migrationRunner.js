@@ -119,6 +119,14 @@ async function statementTargetExists(conn, stmt) {
   if (m) return columnExists(conn, m[1], m[2]);
   m = s.match(/^ALTER TABLE (\w+) ADD (?:UNIQUE )?(?:INDEX|KEY) (\w+)/i);
   if (m) return indexExists(conn, m[1], m[2]);
+  m = s.match(/^ALTER TABLE (\w+) ADD CONSTRAINT (\w+) FOREIGN KEY/i);
+  if (m) {
+    const [keys] = await conn.execute(
+      'SELECT 1 FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME=? AND CONSTRAINT_NAME=?',
+      [m[1], m[2]]
+    );
+    return keys.length > 0;
+  }
   return false;
 }
 
@@ -128,8 +136,7 @@ async function statementTargetExists(conn, stmt) {
  */
 async function runMigrations() {
   if (!fs.existsSync(MIGRATIONS_DIR)) {
-    console.log('migrations 目录不存在，跳过数据库迁移');
-    return [];
+    throw new Error('缺少数据库迁移目录，拒绝启动');
   }
 
   const files = fs.readdirSync(MIGRATIONS_DIR)
@@ -142,6 +149,13 @@ async function runMigrations() {
     const [[lock]] = await conn.execute("SELECT GET_LOCK(SHA2(CONCAT('auth-migrations:', DATABASE()), 256), 120) AS acquired");
     if (lock.acquired !== 1) throw new Error('等待数据库迁移锁超时');
     const applied = await getAppliedMigrations(conn);
+    const { checkKey, initializeKey } = require('./storageKey');
+    const pinned = applied.has('021_storage_key');
+    if (pinned) await checkKey(conn);
+    else if (applied.has('016_verified_card_storage')) {
+      // Existing encrypted installations must prove possession before applying new DDL.
+      await require('./storageKey').checkExistingCard(conn);
+    }
     for (const file of files) {
       const version = path.parse(file).name;
       if (applied.has(version)) continue;
@@ -156,6 +170,7 @@ async function runMigrations() {
             await conn.query(stmt);
           }
         }
+        if (version === '021_storage_key') await initializeKey(conn);
         await conn.execute('INSERT INTO schema_migrations (version) VALUES (?)', [version]);
         await conn.commit();
         newlyApplied.push(version);
@@ -166,6 +181,7 @@ async function runMigrations() {
         throw err;
       }
     }
+    await checkKey(conn);
   } finally {
     try {
       await conn.execute("SELECT RELEASE_LOCK(SHA2(CONCAT('auth-migrations:', DATABASE()), 256))");

@@ -35,6 +35,13 @@ let created = false;
     if (process.env.E2E_LEGACY_SCHEMA === '1') {
       const historical = spawnSync('git', ['show', 'v1.2.0:server/schema.sql'], { cwd: __dirname, encoding: 'utf8' });
       if (historical.status !== 0) throw new Error('Legacy migration acceptance requires the v1.2.0 git tag');
+      const nineDb = dbName + '_nine';
+      const nineInput = historical.stdout.replaceAll('`auth-system`', '`' + nineDb + '`');
+      docker(['exec', '-i', name, 'sh', '-c', 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --default-character-set=utf8mb4'], { input: nineInput });
+      const nine = spawnSync(process.execPath, [path.join(__dirname, 'test-nine-table.js')], {
+        stdio: 'inherit', env: { ...databaseEnv, DB_NAME: nineDb }
+      });
+      if (nine.status !== 0) throw new Error('Nine-table migration acceptance failed');
       const legacyDb = dbName + '_v120';
       const input = historical.stdout.replaceAll('`auth-system`', `\`${legacyDb}\``);
       docker(['exec', '-i', name, 'sh', '-c', 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --default-character-set=utf8mb4'], { input });

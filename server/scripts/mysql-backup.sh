@@ -18,8 +18,8 @@ case "${1:-once}" in
     done
     ;;
   health)
-    [[ -d "$directory" && ! -f "$directory/last-failure" ]]
-    [[ -n "$(find "$directory" -maxdepth 1 -type f -name 'auth-backup-*.sql.gz' -mmin -1560 -print -quit)" ]]
+    [[ -d "$directory" && ! -f "$directory/last-failure" ]] || exit 1
+    [[ -n "$(find "$directory" -maxdepth 1 -type f -name 'auth-backup-*.sql.gz' -mmin -1560 -print -quit)" ]] || exit 1
     ;;
   once)
     [[ "$retention" =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'BACKUP_RETENTION_DAYS 必须为 1 至 9999 的整数' >&2; exit 1; }

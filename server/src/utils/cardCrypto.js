@@ -23,6 +23,9 @@ function getPepper() {
 
 /** 检查 Pepper 是否已配置（启动时调用） */
 function ensurePepper() {
+  if (process.env.NODE_ENV === 'production' && getPepper() && getPepper().trim().length < 32) {
+    throw new Error('生产 CARD_PEPPER 必须至少 32 个字符，请核对原密钥并按迁移流程处理，勿直接替换');
+  }
   if (!getPepper()) {
     console.error(
       '\n❌ 未配置 CARD_PEPPER 环境变量。\n' +
