@@ -100,7 +100,7 @@ async function detectPublicIp() {
 
 /** 构建 CORS 允许的源列表 */
 function buildAllowedOrigins(publicIp) {
-  const origins = [
+  const origins = process.env.NODE_ENV === 'production' ? [] : [
     `http://localhost:${PORT}`,
     'http://localhost:5173',
     'http://127.0.0.1:5173',
@@ -133,17 +133,16 @@ function buildAllowedOrigins(publicIp) {
 
   // 数据库迁移
   const { runMigrations } = require('./utils/migrationRunner');
-  await runMigrations();
+  await runMigrations({ mode: process.env.DB_MIGRATION_MODE });
 
   // 首次启动引导：从环境变量创建初始超管（admins 为空时）
   const { bootstrapFromEnv } = require('./utils/bootstrap');
   await bootstrapFromEnv();
 
-  // CORS 允许源：环境变量与本地开发源即刻生效；公网 IP 探测改为后台执行，
-  // 不再阻塞启动（离线/内网环境最多拖慢 12s），探测完成后追加进同一数组
+  // 生产只允许明确配置的来源。开发环境可在启动后补充探测到的公网 IP。
   const allowedOrigins = buildAllowedOrigins(null);
   console.log(`CORS 允许的源: ${allowedOrigins.join(', ')}`);
-  if (process.env.DETECT_PUBLIC_IP === 'true') detectPublicIp()
+  if (process.env.NODE_ENV !== 'production' && process.env.DETECT_PUBLIC_IP === 'true') detectPublicIp()
     .then((publicIp) => {
       if (!publicIp) return console.log('未能自动检测公网IP，使用环境变量配置');
       console.log(`检测到公网IP: ${publicIp}`);
@@ -393,19 +392,19 @@ function buildAllowedOrigins(publicIp) {
       try { await cacheStore.closeRedis(); } catch { /* Redis 已关闭 */ }
       await require('./services/securityJournal').drain();
       try { await pool.end(); } catch { /* 连接池已关闭 */ }
-      process.exit(0);
+      process.exit(signal === 'uncaughtException' ? 1 : 0);
     });
   }
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('unhandledRejection', (reason) => {
-    console.error('未处理的 Promise 拒绝:', reason);
+    console.error('未处理的 Promise 拒绝:', reason?.code || 'unhandled_rejection');
   });
   process.on('uncaughtException', (err) => {
-    console.error('未捕获异常:', err);
+    console.error('未捕获异常:', err?.code || 'uncaught_exception');
     shutdown('uncaughtException');
   });
 })().catch(err => {
-  console.error('服务启动失败:', err.message);
+  console.error('服务启动失败:', err.sql || err.sqlMessage ? err.code : err.message);
   process.exit(1);
 });

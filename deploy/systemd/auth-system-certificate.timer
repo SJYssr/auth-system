@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the Auth System HTTPS certificate twice daily
+
+[Timer]
+OnCalendar=*-*-* 03,15:10:00
+RandomizedDelaySec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

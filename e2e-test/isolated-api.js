@@ -6,7 +6,9 @@ const express = require('../server/node_modules/express');
 if (!/^auth_system_acceptance_[a-f0-9]+$/.test(process.env.DB_NAME || '') || process.env.DB_HOST !== '127.0.0.1') {
   throw new Error('Requires a disposable local acceptance database');
 }
+const verify = process.env.DB_MIGRATION_MODE === 'verify';
 for (const name of ['CARD_PEPPER', 'AUDIT_KEY', 'CAPTCHA_SECRET']) {
+  if (name === 'CARD_PEPPER' && verify) continue;
   process.env[name] = crypto.randomBytes(32).toString('hex');
 }
 process.env.SECURITY_ALERT_EMAIL = '';
@@ -39,7 +41,15 @@ async function fixtureAdmin(superuser=true) {
 async function run(suite) {
   let server;
   try {
-    await runMigrations();
+    await runMigrations({mode:verify ? 'verify' : 'apply'});
+    if (verify) {
+      const denied = {code:'ER_TABLEACCESS_DENIED_ERROR'};
+      await assert.rejects(pool.query('CREATE TABLE should_be_denied (id INT)'),denied);
+      await assert.rejects(pool.query('UPDATE sales_ledger SET amount=amount WHERE 0'),denied);
+      await assert.rejects(pool.query('DELETE FROM security_journal WHERE 0'),denied);
+      await assert.rejects(pool.query('UPDATE storage_key_checks SET challenge=challenge WHERE 0'),denied);
+      console.log('PASS | restricted runtime has no schema, ledger, audit or key mutation privileges');
+    }
     const app = express();
     app.use(express.json());
     app.use('/',require('../server/src/routes/root'));

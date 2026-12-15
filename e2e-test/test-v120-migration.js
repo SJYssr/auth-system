@@ -12,6 +12,12 @@ const auth = require('../server/src/services/clientAuthService');
 const { runMigrations } = require('../server/src/utils/migrationRunner');
 
 async function main() {
+  await assert.rejects(runMigrations({ mode: 'verify' }), { code:'ER_NO_SUCH_TABLE' });
+  const [tables] = await pool.query("SHOW TABLES LIKE 'schema_migrations'");
+  assert.equal(tables.length, 0);
+  const [legacyAdmin] = await pool.execute(
+    "INSERT INTO admins(username,email,password,token,status) VALUES ('legacy-test','legacy@example.test','unused','old-session','disabled')"
+  );
   const [columns] = await pool.execute("SHOW COLUMNS FROM cards WHERE Field IN ('card', 'card_hash', 'card_ciphertext')");
   assert.deepEqual(columns.map(c => [c.Field, c.Null]), [['card', 'NO']]);
   const appKey = crypto.randomBytes(9).toString('hex');
@@ -36,6 +42,8 @@ async function main() {
   const unusedCode = 'SoldUnactivatedCard-0002';
   await pool.execute('INSERT INTO cards (app_id, card, points) VALUES (?, ?, 15)', [app.insertId, unusedCode]);
   const runs = await Promise.all([runMigrations(), runMigrations()]);
+  const [[legacyState]] = await pool.execute('SELECT token,status FROM admins WHERE id=?',[legacyAdmin.insertId]);
+  assert.deepEqual(legacyState, { token:null, status:'disabled' });
   assert.equal(runs.filter(r => r.includes('016_verified_card_storage')).length, 1);
   const [deliveries] = await pool.execute('SELECT event, payload, status FROM webhook_deliveries WHERE webhook_id = ? ORDER BY id', [hook.insertId]);
   assert.deepEqual(deliveries.map(d => JSON.parse(d.payload).data), [{ app_id: app.insertId, card_id: active.insertId }, { app_id: app.insertId }]);
@@ -58,6 +66,10 @@ async function main() {
   await auth.heartbeat(appKey, code, token);
   assert.ok((await auth.cardLogin(appKey, unusedCode, device + '-new', null, '127.0.0.1')).token);
   assert.deepEqual(await runMigrations(), []);
+  assert.deepEqual(await runMigrations({ mode:'verify' }), []);
+  await pool.execute("INSERT INTO schema_migrations(version) VALUES ('future_schema')");
+  await assert.rejects(runMigrations({ mode:'verify' }), /迁移版本与当前代码不一致/);
+  await pool.execute("DELETE FROM schema_migrations WHERE version='future_schema'");
   console.log('PASS | v1.2.0 active session, paid expiry, first activation and concurrent upgrade survive migration');
 
   // Represent an installation where 014 already ran. Some original values can
@@ -71,6 +83,7 @@ async function main() {
   const lostCode = 'RestoredFromBackup-1003';
   const [lost] = await pool.execute('INSERT INTO cards (app_id, card_hash) VALUES (?, ?)', [app.insertId, cardCrypto.hashCard(lostCode)]);
   await assert.rejects(runMigrations(), new RegExp(`ID=${lost.insertId}.*从备份恢复`));
+  await assert.rejects(runMigrations({ mode:'verify' }), /迁移版本与当前代码不一致/);
   const [[retained]] = await pool.execute('SELECT card, card_hash FROM cards WHERE id = ?', [pending.insertId]);
   assert.equal(retained.card, pendingCode);
   assert.equal(retained.card_hash, null);

@@ -61,7 +61,8 @@ async function refund(id,input,operator) {
   const {result,jobs}=await transaction(async conn=>{
     const {order,product}=await orders.lockOrder(conn,id,operator);
     if (order.status!=='fulfilled') throw new Error('仅已交付订单可办理整单退款');
-    const [[paid]]=await conn.execute("SELECT amount FROM sales_ledger WHERE order_id=? AND kind='receipt' FOR UPDATE",[id]);
+    // lockOrder 已独占订单，收款流水只读。共享锁允许仅有 SELECT/INSERT 的流水账号核验凭证。
+    const [[paid]]=await conn.execute("SELECT amount FROM sales_ledger WHERE order_id=? AND kind='receipt' FOR SHARE",[id]);
     if (!paid || cents(paid.amount)!==cents(order.amount)) throw new Error('原收款流水缺失或金额不符，请先核账');
     await orders.recordEntry(conn,order,'refund',input.amount,input.reference,operator,reason);
     const [cards]=await conn.execute(

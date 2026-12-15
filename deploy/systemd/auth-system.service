@@ -1,0 +1,47 @@
+[Unit]
+Description=Auth System API and web console
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=6
+
+[Service]
+Type=exec
+User=authsystem
+Group=authsystem
+WorkingDirectory=/opt/auth-system/current/server
+Environment=NODE_ENV=production DOTENV_CONFIG_QUIET=true
+EnvironmentFile=/etc/auth-system/database.env
+EnvironmentFile=/etc/auth-system/secrets.env
+EnvironmentFile=/etc/auth-system/runtime.env
+EnvironmentFile=/opt/auth-system/current/revision.env
+ExecStart=/usr/bin/node --max-old-space-size=144 src/index.js
+ExecStartPost=/usr/bin/bash /opt/auth-system/current/deploy/ready.sh
+Restart=always
+RestartSec=5s
+TimeoutStartSec=60s
+TimeoutStopSec=16s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectProc=invisible
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryHigh=220M
+MemoryMax=290M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

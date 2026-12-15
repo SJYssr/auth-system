@@ -23,6 +23,8 @@ curl --fail http://localhost:3000/health   # {"status":"ok"} 即就绪
 
 ## 方式二：源码部署
 
+使用 systemd、已有 MySQL 和独立站点时，参见[原生主机部署与回退](systemd-deployment.md)。该方案将数据库升级权限与在线服务分开。
+
 环境要求：Node.js 24 LTS、MySQL ≥ 8.0。
 
 ```bash
@@ -74,7 +76,9 @@ server {
 | `CARD_PEPPER` | 卡密查询与加密的服务端密钥，需持久保存 |
 | `LICENSE_SIGNING_KEY` | 生产必填，Ed25519 PKCS8 DER hex 或 PEM；密钥轮换须同步客户端可信公钥 |
 | `CARD_OFFLINE_HOURS` | 0=只允许在线授权；大于0且不超过24=离线窗口小时数 |
-| `CORS_ORIGINS` | 额外允许跨域的来源（逗号分隔） |
+| `DB_POOL_LIMIT` | 每进程 2 至 100 个连接，默认 20。多实例与运维连接需要单独预留 |
+| `DB_MIGRATION_MODE` | 默认 `apply` 自动升级。`verify` 只检查迁移版本及卡密密钥，适用于单独迁移账号 |
+| `CORS_ORIGINS` | 逗号分隔的允许来源。生产环境不预置本地开发来源，也不自动探测公网 IP |
 | `TRUST_PROXY` | 信任的反代层数，默认 `false`（失败关闭）；部署在单层 OpenResty/Nginx 之后请设 `1`，否则按 IP 限流会把所有请求看成同一个内网地址 |
 | `METRICS_TOKEN` | `/metrics` 的 Bearer token；未配置时仅允许回环地址访问 |
 | `SETUP_TOKEN` | 首次初始化的带外口令；未配置时 `POST /api/setup` 整体关闭 |
@@ -94,7 +98,7 @@ server {
 
 1. **备份**（见下节）。
 2. `git pull` 到目标版本（版本记录见 [CHANGELOG](../CHANGELOG.md)）。
-3. 确认保留 `CARD_PEPPER` / `LICENSE_SIGNING_KEY`，检查 `server/migrations/` 待执行变更。服务启动时自动应用未执行迁移，存量库不会重跑 schema 初始化脚本。
+3. 确认保留 `CARD_PEPPER` / `LICENSE_SIGNING_KEY`，检查 `server/migrations/` 待执行变更。默认模式启动时自动应用未执行迁移，存量库不会重跑 schema 初始化脚本。
 4. `docker compose up -d --build`（或源码部署则 `npm ci && npm run build` 后重启）。
 5. 访问 `/health` 确认就绪，用管理员账号验证登录与核心流程。
 

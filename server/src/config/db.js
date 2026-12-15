@@ -12,6 +12,11 @@ for (const key of required) {
   }
 }
 
+const limit = process.env.DB_POOL_LIMIT ?? '20';
+if (!/^(?:[2-9]|[1-9][0-9]|100)$/.test(limit)) {
+  throw new Error('DB_POOL_LIMIT 必须为 2 到 100 之间的整数');
+}
+
 const pool = mysql.createPool({
   host: process.env.DB_HOST,
   port: parseInt(process.env.DB_PORT),
@@ -20,7 +25,8 @@ const pool = mysql.createPool({
   database: process.env.DB_NAME,
   charset: 'utf8mb4',
   waitForConnections: true,
-  connectionLimit: 20,
+  connectionLimit: Number(limit),
+  ...(process.env.DB_POOL_LIMIT ? { maxIdle: Math.min(4, Number(limit) - 1) } : {}),
   queueLimit: 100,
   connectTimeout: 5000,
   supportBigNumbers: true,

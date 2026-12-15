@@ -1,0 +1,12 @@
+[Unit]
+Description=Renew the Auth System certificate and verify the served chain
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=/etc/auth-system/runtime.env
+ExecStart=/usr/bin/certbot renew --quiet --non-interactive --no-directory-hooks --config-dir /etc/auth-system/acme --work-dir /var/lib/auth-system-acme --logs-dir /var/log/auth-system-acme
+ExecStartPost=/usr/bin/bash /opt/auth-system/current/deploy/sync-certificate.sh
+TimeoutStartSec=15min

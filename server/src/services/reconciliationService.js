@@ -45,7 +45,7 @@ async function check(id,input,operator) {
   return transaction(async conn=>{
     const [[record]]=await conn.execute(
       'SELECT s.id,s.amount,s.reference,a.owner_id FROM sales_ledger s JOIN orders o ON o.id=s.order_id '+
-      'JOIN apps a ON a.id=o.app_id WHERE s.id=? FOR UPDATE',[id]);
+      'JOIN apps a ON a.id=o.app_id WHERE s.id=? FOR UPDATE OF o,a FOR SHARE OF s',[id]);
     owns(record,operator);
     const matched=ref===record.reference && amount!==null && cents(record.amount)===cents(amount);
     const note=text(input.note ?? '',255,'核对说明',!matched);

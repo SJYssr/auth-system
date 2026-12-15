@@ -134,7 +134,8 @@ async function statementTargetExists(conn, stmt) {
  * 执行所有待应用的迁移
  * @returns {Promise<string[]>} 已应用的迁移版本列表
  */
-async function runMigrations() {
+async function runMigrations({ mode = 'apply' } = {}) {
+  if (!['apply', 'verify'].includes(mode)) throw new Error('DB_MIGRATION_MODE 只能为 apply 或 verify');
   if (!fs.existsSync(MIGRATIONS_DIR)) {
     throw new Error('缺少数据库迁移目录，拒绝启动');
   }
@@ -142,14 +143,26 @@ async function runMigrations() {
   const files = fs.readdirSync(MIGRATIONS_DIR)
     .filter(f => /\.(sql|js)$/.test(f))
     .sort();
+  if (!files.length) throw new Error('数据库迁移目录为空，拒绝启动');
   const newlyApplied = [];
   const conn = await pool.getConnection();
   try {
     // One connection owns this lock throughout, including DDL's implicit commits.
     const [[lock]] = await conn.execute("SELECT GET_LOCK(SHA2(CONCAT('auth-migrations:', DATABASE()), 256), 120) AS acquired");
     if (lock.acquired !== 1) throw new Error('等待数据库迁移锁超时');
-    const applied = await getAppliedMigrations(conn);
     const { checkKey, initializeKey } = require('./storageKey');
+    if (mode === 'verify') {
+      // 使用独立的迁移账号时，常驻进程连 CREATE TABLE IF NOT EXISTS 也无需执行。
+      // 同时拒绝旧代码连接已经升级过的库，避免意外回滚到不兼容的版本。
+      const [rows] = await conn.execute('SELECT version FROM schema_migrations');
+      const applied = new Set(rows.map(row => row.version));
+      if (files.length !== applied.size || files.some(file => !applied.has(path.parse(file).name))) {
+        throw new Error('数据库迁移版本与当前代码不一致，需使用匹配的版本和迁移账号完成升级');
+      }
+      await checkKey(conn);
+      return [];
+    }
+    const applied = await getAppliedMigrations(conn);
     const pinned = applied.has('021_storage_key');
     if (pinned) await checkKey(conn);
     else if (applied.has('016_verified_card_storage')) {
@@ -177,7 +190,7 @@ async function runMigrations() {
         console.log(`✅ 迁移已应用: ${version}`);
       } catch (err) {
         await conn.rollback().catch(() => {});
-        console.error(`❌ 迁移失败: ${version}`, err.message);
+        console.error(`❌ 迁移失败: ${version}`, err.code || 'migration_failed');
         throw err;
       }
     }

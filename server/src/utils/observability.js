@@ -24,16 +24,21 @@ function requestIdMiddleware(req, res, next) {
 }
 
 /**
- * 结构化日志中间件：记录每个请求的方法/路径/状态/耗时/request_id
+ * 访问日志使用路由模板，避免输出用户提交的路径参数和任意查询内容。
  */
 function safeRequestPath(req) {
-  const url = new URL(req.originalUrl || req.url, 'http://localhost');
-  for (const key of [...url.searchParams.keys()]) {
-    if (['token', 'password', 'secret', 'key', 'card', 'card_content', 'keyword', 'challenge', 'code', 'buyer_key', 'recovery_code', 'captcha_code', 'authorization'].includes(key.toLowerCase())) {
-      url.searchParams.set(key, '***');
-    }
+  // morgan 在响应结束时执行。只记录路由模板与数字分页参数，未知字段也不会进入访问日志。
+  const route = metricRoute(req, req.res?.statusCode || 200);
+  const raw = req.originalUrl || req.url || '';
+  const start = raw.indexOf('?');
+  if (start < 0) return route;
+  const query = new URLSearchParams(raw.slice(start + 1));
+  const page = new URLSearchParams();
+  for (const key of ['page', 'pageSize', 'per_page']) {
+    const value = query.get(key);
+    if (value && /^[0-9]{1,6}$/.test(value)) page.set(key, value);
   }
-  return url.pathname + url.search;
+  return page.size ? route + '?' + page : route;
 }
 
 function requestLogger(req, res, next) {

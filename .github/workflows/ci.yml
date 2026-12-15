@@ -18,6 +18,10 @@ jobs:
         with:
           node-version: 24
 
+      - name: 校验原生部署脚本
+        run: |
+          for script in deploy/*.sh; do bash -n "$script"; done
+
       - name: 安装后端依赖
         run: npm ci --prefix server
 
@@ -215,6 +219,7 @@ jobs:
         env:
           E2E_LEGACY_SCHEMA: '1'
           E2E_COMMERCIAL_UI: '1'
+          E2E_RUNTIME_GRANTS: '1'
           E2E_FULL_FLOW: '1'
           E2E_SDK: '1'
 

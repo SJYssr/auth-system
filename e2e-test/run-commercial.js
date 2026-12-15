@@ -46,6 +46,7 @@ async function runSuite(port,suite,sql=schema,suffix='') {
   if (init===sql || /\x60auth-system\x60|^\s*(?:USE|CREATE DATABASE|DROP DATABASE)\s/im.test(init)) throw new Error('Unexpected database selection in schema');
   const control=await mysql.createConnection(config);
   let owned=false;
+  let runtime;
   try {
     // Fail on an existing name. Never drop a database the runner did not create.
     await control.query('CREATE DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci',[database]);
@@ -53,17 +54,40 @@ async function runSuite(port,suite,sql=schema,suffix='') {
     const conn=await mysql.createConnection({...config,database,multipleStatements:true});
     try { await conn.query(init); } finally { await conn.end(); }
     const testEnv={...process.env, DB_HOST:config.host,DB_PORT:String(port),DB_USER:user,DB_PASSWORD:password,
-      DB_NAME:database,NODE_ENV:'test',BIND_HOST:'127.0.0.1',DETECT_PUBLIC_IP:'false',
+      DB_NAME:database,DB_MIGRATION_MODE:'apply',NODE_ENV:'test',BIND_HOST:'127.0.0.1',DETECT_PUBLIC_IP:'false',
       SECURITY_ALERT_EMAIL:'',ADMIN_NETWORKS:'',ADMIN_MFA_REQUIRED:'false',ADMIN_WEB_ORIGIN:'',
       SMTP_HOST:'',SMTP_USER:'',SMTP_PASS:'',TRUST_PROXY:'false',CARD_PEPPER:crypto.randomBytes(32).toString('hex'),
       INITIAL_ADMIN_USERNAME:'local_acceptance',INITIAL_ADMIN_PASSWORD:crypto.randomBytes(24).toString('hex')};
     console.log('Running',suite);
+    if (suite==='store-ui' && process.env.E2E_RUNTIME_GRANTS==='1') {
+      const migrate=spawnSync(process.execPath,[path.join(__dirname,'../server/scripts/migrate.js'),database],{
+        stdio:'inherit',env:{...testEnv,NODE_ENV:'production'}
+      });
+      if (migrate.status!==0) throw new Error('Isolated database migration failed');
+      await control.query('USE ??',[database]);
+      const [[{peer}]]=await control.query("SELECT SUBSTRING_INDEX(USER(),'@',-1) AS peer");
+      const appUser='test_auth_'+crypto.randomBytes(7).toString('hex');
+      const appPass=crypto.randomBytes(24).toString('hex');
+      await control.query('SET @app_user=?, @app_host=?',[appUser,peer]);
+      const [grants]=await control.query(fs.readFileSync(path.join(__dirname,'../deploy/runtime-grants.sql'),'utf8'));
+      if (!grants.length) throw new Error('No runtime table grants');
+      await control.query('CREATE USER ?@? IDENTIFIED BY ?',[appUser,peer,appPass]);
+      runtime=[appUser,peer];
+      for (const row of grants) await control.query(Object.values(row)[0]);
+      Object.assign(testEnv,{DB_USER:appUser,DB_PASSWORD:appPass,DB_MIGRATION_MODE:'verify',DB_POOL_LIMIT:'5'});
+      delete testEnv.E2E_MYSQL_PASSWORD;
+      delete testEnv.E2E_MYSQL_USER;
+    }
     if (suite==='full-flow') return await require('./run-full-flow')(testEnv);
     const result=spawnSync(process.execPath,[path.join(__dirname,'test-'+suite+'.js')],{stdio:'inherit',env:testEnv});
     if (result.status!==0) throw new Error(suite+' acceptance failed');
   } finally {
     try {
-      if (owned) await control.query('DROP DATABASE ??',[database]);
+      try {
+        if (runtime) await control.query('DROP USER ?@?',runtime);
+      } finally {
+        if (owned) await control.query('DROP DATABASE ??',[database]);
+      }
     } finally { await control.end(); }
   }
 }
