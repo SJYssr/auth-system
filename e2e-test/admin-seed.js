@@ -1,14 +1,8 @@
 // 创建/删除 e2e 测试管理员（密码 E2eTest@2026，超管/普管各一）
 // 同时写入确定性 token（存 SHA-256 哈希），供 Playwright 测试注入 HttpOnly Cookie 免验证码登录。
-// ⚠ 仅用于测试库！环境变量优先读 e2e-test/.env，不存在时回退 server/.env
-const path = require('path');
-const fs = require('fs');
+// 仅使用显式指定的本机临时库。
 const crypto = require('crypto');
-const envLocal = path.join(__dirname, '.env');
-const envFallback = path.join(__dirname, '../server/.env');
-require('./require-local-database');
-require('dotenv').config({ path: fs.existsSync(envLocal) ? envLocal : envFallback });
-const mysql = require('mysql2/promise');
+const fixtureConnection = require('./require-local-database');
 const bcrypt = require('bcryptjs');
 
 const NAME = 'e2e_test_admin';
@@ -21,12 +15,7 @@ const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 (async () => {
   const mode = process.argv[2];
-  const conn = await mysql.createConnection({
-    host: process.env.DB_HOST, port: +process.env.DB_PORT,
-    user: process.env.DB_USER, password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME, charset: 'utf8mb4', connectTimeout: 10000,
-  });
-  // 显式回显目标库：环境变量未传时会回退读 server/.env（可能指向远程库），避免静默写错库
+  const conn = await fixtureConnection();
   console.log(`[admin-seed] 目标数据库 ${process.env.DB_HOST}:${process.env.DB_PORT}/${process.env.DB_NAME}`);
   // a854792 起 auth 中间件只认 admin_sessions 表（admins.token 已废弃），
   // 确定性 token 需同步写入一条未过期的会话行，供 Playwright 注入 HttpOnly Cookie 使用

@@ -2,23 +2,20 @@
 // 覆盖：首激发放 token → 同设备复登 → 异设备 -1011 → 登出释放 → 换设备再登 →
 //       到期查询 → 公告/版本接口 → 激活配额 -1012
 // 依赖：后端运行在 E2E_BASE（默认 http://localhost:3100），且 admin-seed 同款测试库配置
-const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const http = require('http');
-
-const envLocal = path.join(__dirname, '.env');
-const envFallback = path.join(__dirname, '../server/.env');
-require('./require-local-database');
-require('dotenv').config({ path: fs.existsSync(envLocal) ? envLocal : envFallback });
-
-const mysql = require('mysql2/promise');
+const fixtureConnection = require('./require-local-database');
 const BASE = process.env.E2E_BASE || 'http://localhost:3100';
 
 const results = [];
 function record(name, ok, detail = '') {
   results.push({ name, ok });
   console.log(`${ok ? 'PASS' : 'FAIL'} | ${name}${detail ? ' | ' + String(detail).slice(0, 120) : ''}`);
+}
+
+// Responses can contain reusable tokens, card numbers and webhook credentials.
+function statusInfo({status,data}) {
+  return 'HTTP ' + status + (data?.errcode ? ' errcode=' + data.errcode : '');
 }
 
 async function j(method, path, body, headers = {}) {
@@ -69,13 +66,9 @@ async function cleanup() {
 
 (async () => {
   try {
-    db = await mysql.createConnection({
-      host: process.env.DB_HOST, port: +process.env.DB_PORT,
-      user: process.env.DB_USER, password: process.env.DB_PASSWORD,
-      database: process.env.DB_NAME, charset: 'utf8mb4', connectTimeout: 10000,
-    });
+    db = await fixtureConnection();
   } catch (e) {
-    console.error('无法连接测试数据库（检查 e2e-test/.env 或 server/.env）:', e.message);
+    console.error('无法连接本地测试数据库（检查 DB_* 环境变量）:', e.message);
     process.exit(1);
   }
 
@@ -86,23 +79,23 @@ async function cleanup() {
 
     // ===== 建应用 + 发卡 =====
     let r = await j('POST', '/api/admin/apps', { app_name: `e2e_flow_app_${RUN}`, version: '1.0.0' }, superAuth);
-    record('超管创建应用', r.data?.success === true && !!r.data.data?.softid, JSON.stringify(r.data).slice(0, 80));
+    record('超管创建应用', r.data?.success === true && !!r.data.data?.softid, statusInfo(r));
     appId = r.data?.data?.id; softid = r.data?.data?.softid;
 
     r = await j('POST', '/api/admin/cards/batch', { request_id: crypto.randomUUID(), app_id: appId, count: 3, card_type: '天卡', points: 1 }, superAuth);
     const cards = (r.data?.data?.cards || []).map(c => c.card);
-    record('批量生成3张卡密', r.data?.success === true && cards.length === 3, JSON.stringify(r.data).slice(0, 80));
+    record('批量生成3张卡密', r.data?.success === true && cards.length === 3, statusInfo(r));
     const [c1, c2] = cards;
 
     // ===== 首激 =====
     r = await j('POST', '/login', { Softid: softid, Card: c1, Mac: MAC_A });
     const token1 = r.data?.token;
-    record('首激返回16位token', typeof token1 === 'string' && token1.length === 16, JSON.stringify(r.data).slice(0, 60));
+    record('首激返回16位token', typeof token1 === 'string' && token1.length === 16, statusInfo(r));
 
     // ===== 同设备复登：token 已哈希入库，轮换发放新会话（旧 token 立即失效） =====
     r = await j('POST', '/login', { Softid: softid, Card: c1, Mac: MAC_A });
     const token1b = r.data?.token;
-    record('同设备复登返回新token', typeof token1b === 'string' && token1b.length === 16 && token1b !== token1, JSON.stringify(r.data).slice(0, 60));
+    record('同设备复登返回新token', typeof token1b === 'string' && token1b.length === 16 && token1b !== token1, statusInfo(r));
     r = await j('POST', '/heartbeat', { Softid: softid, Card: c1, Token: token1 });
     record('旧token心跳→-1002', r.data?.errcode === '-1002', `errcode=${r.data?.errcode}`);
 
@@ -117,11 +110,11 @@ async function cleanup() {
 
     // ===== 登出释放会话；机器码绑定依旧生效 =====
     r = await j('POST', '/logout', { Softid: softid, Card: c1, Token: token1b });
-    record('登出成功result=1', r.data?.result === '1', JSON.stringify(r.data).slice(0, 60));
+    record('登出成功result=1', r.data?.result === '1', statusInfo(r));
     r = await j('POST', '/login', { Softid: softid, Card: c1, Mac: MAC_B });
     record('登出后异设备仍被机器码绑定拒绝-1010', r.data?.errcode === '-1010', `errcode=${r.data?.errcode}`);
     r = await j('POST', '/login', { Softid: softid, Card: c1, Mac: MAC_A });
-    record('登出后同设备可重新登录(新token)', typeof r.data?.token === 'string' && r.data.token !== token1, JSON.stringify(r.data).slice(0, 60));
+    record('登出后同设备可重新登录(新token)', typeof r.data?.token === 'string' && r.data.token !== token1, statusInfo(r));
 
     // ===== 到期时间（需 token）=====
     const token2 = r.data?.token;
@@ -132,7 +125,7 @@ async function cleanup() {
 
     // ===== 心跳保活 =====
     r = await j('POST', '/heartbeat', { Softid: softid, Card: c1, Token: token2 });
-    record('心跳保活返回result=1', r.data?.result === '1', JSON.stringify(r.data).slice(0, 60));
+    record('心跳保活返回result=1', r.data?.result === '1', statusInfo(r));
     r = await j('POST', '/heartbeat', { Softid: softid, Card: c1, Token: 'bad-token' });
     record('心跳错误token→-1002', r.data?.errcode === '-1002', `errcode=${r.data?.errcode}`);
 
@@ -161,18 +154,18 @@ async function cleanup() {
     const expCard = r.data?.data?.cards?.[0]?.card;
     r = await j('POST', '/login', { Softid: softid, Card: expCard, Mac: MAC_A });
     const expToken = r.data?.token;
-    record('过期测试卡激活', !!expToken, JSON.stringify(r.data).slice(0, 60));
+    record('过期测试卡激活', !!expToken, statusInfo(r));
 
     // ===== 在线会话列表 =====
     r = await j('GET', `/api/admin/sessions?reveal=1&keyword=${expCard}`, null, superAuth);
     const sessRow = (r.data?.data || []).find(s => s.card === expCard);
-    record('会话列表包含刚激活的卡', !!sessRow, JSON.stringify(r.data).slice(0, 80));
+    record('会话列表包含刚激活的卡', !!sessRow, statusInfo(r));
 
     // ===== 过期卡拦截（会话仍有效 + 卡已过期 → -1005） =====
     r = await j('GET', `/api/admin/cards?card=${expCard}`, null, superAuth);
     const expCardId = r.data?.data?.[0]?.id;
     r = await j('PUT', `/api/admin/cards/${expCardId}`, { card: expCard, expires_at: '2000-01-01 00:00:00' }, superAuth);
-    record('把测试卡改为已过期', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    record('把测试卡改为已过期', r.data?.success === true, statusInfo(r));
     r = await j('POST', '/heartbeat', { Softid: softid, Card: expCard, Token: expToken });
     record('过期卡心跳→-1005', r.data?.errcode === '-1005', `errcode=${r.data?.errcode}`);
     r = await j('POST', '/expiry', { Softid: softid, Card: expCard, Token: expToken });
@@ -185,7 +178,7 @@ async function cleanup() {
     const c1Sess = (r.data?.data || []).find(s => s.card === c1);
     record('会话列表包含c1活跃会话', !!c1Sess);
     r = await j('DELETE', `/api/admin/sessions/${c1Sess?.id}`, null, superAuth);
-    record('踢下线成功', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    record('踢下线成功', r.data?.success === true, statusInfo(r));
     const [audit] = await db.execute(
       "SELECT target_name, description, request_data FROM logs WHERE module = 'cards' AND ((action = 'kick_session' AND target_id = ?) OR (action = 'update' AND target_id = ?))",
       [c1Sess.id, expCardId]
@@ -211,7 +204,7 @@ async function cleanup() {
       const hookUrl = `http://127.0.0.1:${server.address().port}/hook`;
       r = await j('POST', '/api/admin/webhooks', { app_id: appId, url: hookUrl, events: ['card.disabled', 'card.activated'] }, superAuth);
       secret = r.data?.data?.secret;
-      record('webhook创建成功(返回签名密钥)', !!secret, JSON.stringify(r.data).slice(0, 60));
+      record('webhook创建成功(返回签名密钥)', !!secret, statusInfo(r));
       // 触发 card.disabled：禁用刚创建的测试卡
       r = await j('PUT', `/api/admin/cards/${expCardId}`, { status: 'disabled' }, superAuth);
       record('禁用卡密触发事件', r.data?.success === true);
@@ -220,7 +213,7 @@ async function cleanup() {
       return { payload, secret, hookUrl };
     })();
     record('webhook收到card.disabled推送', hookResult.payload?.event === 'card.disabled',
-      hookResult.payload && JSON.stringify(hookResult.payload).slice(0, 100));
+      hookResult.payload?.event);
     if (hookResult.payload?.body && hookResult.payload?.signature) {
       const [deliveries] = await db.execute(
         "SELECT d.payload FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE w.url = ? AND d.event = 'card.disabled'",
@@ -237,14 +230,14 @@ async function cleanup() {
 
     // ===== 公告/版本 =====
     r = await j('POST', '/version', { Softid: softid });
-    record('版本接口返回1.0.0', r.data?.version === '1.0.0', JSON.stringify(r.data).slice(0, 60));
+    record('版本接口返回1.0.0', r.data?.version === '1.0.0', statusInfo(r));
 
     // ===== 激活配额 -1012：普通管理员 max_card_activations=2 =====
     r = await j('POST', '/api/admin/admins', {
       username: NORMAL, email: `${NORMAL}@e2e.test`, password: 'E2eFlow@2026',
       is_superuser: 0, max_apps: 2, max_card_activations: 2
     }, superAuth);
-    record('超管创建普通管理员(激活配额2)', r.data?.success === true, JSON.stringify(r.data).slice(0, 80));
+    record('超管创建普通管理员(激活配额2)', r.data?.success === true, statusInfo(r));
     await seedAdmin(NORMAL, 'e2eflow' + RUN + 'normaltokn', false);
     normalAuth = { Authorization: `Bearer ${'e2eflow' + RUN + 'normaltokn'}` };
 
@@ -264,7 +257,7 @@ async function cleanup() {
     await db.execute('UPDATE cards SET quota_reserved=0,app_id=?,owner_id=(SELECT id FROM admins WHERE username=?) WHERE batch_id=?',[normalAppId,NORMAL,used.data.data.batch_id]);
 
     r = await j('POST', '/login', { Softid: normalSoftid, Card: normCards[0], Mac: MAC_A });
-    record('普通管理员第1张卡激活', !!r.data?.token, JSON.stringify(r.data).slice(0, 60));
+    record('普通管理员第1张卡激活', !!r.data?.token, statusInfo(r));
     r = await j('POST', '/login', { Softid: normalSoftid, Card: normCards[1], Mac: MAC_A });
     record('普通管理员第2张卡激活', !!r.data?.token);
 
@@ -288,7 +281,7 @@ async function cleanup() {
 
     // ===== 应用文档 =====
     r = await j('PUT', `/api/admin/apps/${appId}/docs`, { intro: { title: 'intro', content: '<p>doc</p>' } }, superAuth);
-    record('保存应用文档', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    record('保存应用文档', r.data?.success === true, statusInfo(r));
     r = await j('GET', `/api/admin/apps/${appId}/docs`, null, superAuth);
     record('读回应用文档', r.data?.data?.intro?.content === '<p>doc</p>');
     r = await j('GET', `/api/public/apps/${appId}`);
@@ -299,11 +292,11 @@ async function cleanup() {
     const CAT = `e2e_flow_cat_${RUN}`;
     r = await j('POST', '/api/admin/categories', { name: CAT, sort_order: 1 }, superAuth);
     const catId = r.data?.data?.id;
-    record('超管创建产品分类', r.data?.success === true && !!catId, JSON.stringify(r.data).slice(0, 60));
+    record('超管创建产品分类', r.data?.success === true && !!catId, statusInfo(r));
     r = await j('POST', '/api/admin/categories', { name: 'x' }, normalAuth);
     record('普通管理员建分类被拒-1003', r.status === 403 && r.data?.errcode === '-1003', `status=${r.status}`);
     r = await j('PUT', `/api/admin/apps/${appId}`, { category_id: catId }, superAuth);
-    record('应用绑定分类', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    record('应用绑定分类', r.data?.success === true, statusInfo(r));
     r = await j('GET', `/api/admin/apps/${appId}`, null, superAuth);
     record('应用详情回显category_id', r.data?.data?.category_id === catId);
     r = await j('GET', '/api/public/apps');
@@ -313,7 +306,7 @@ async function cleanup() {
     r = await j('GET', `/api/admin/apps?category_id=${catId}`, null, superAuth);
     record('按分类过滤应用列表', (r.data?.data || []).some(a => a.id === appId));
     r = await j('DELETE', `/api/admin/categories/${catId}`, null, superAuth);
-    record('删除分类', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    record('删除分类', r.data?.success === true, statusInfo(r));
     r = await j('GET', `/api/admin/apps/${appId}`, null, superAuth);
     record('删除分类后应用回到未分类', r.data?.data?.category_id === null);
 
@@ -337,7 +330,7 @@ async function cleanup() {
 
     // ===== 删管理员资源转移 =====
     r = await j('DELETE', `/api/admin/admins/${norm.id}`, null, superAuth);
-    record('删除普通管理员', r.data?.success === true, JSON.stringify(r.data).slice(0, 60));
+    record('删除普通管理员', r.data?.success === true, statusInfo(r));
     r = await j('GET', `/api/admin/apps/${normalAppId}`, null, superAuth);
     record('其名下应用转移给操作者仍可访问', r.data?.success === true && r.data?.data?.owner_id === sup.id,
       `owner_id=${r.data?.data?.owner_id} sup.id=${sup && sup.id}`);

@@ -33,28 +33,24 @@ docker compose up -d --build
 | `e2e-test/test-api.js` | 公开 API、鉴权拦截、404、限流窗口、公开分类等 19 断言 |
 | `e2e-test/test-public.js` 等 | Playwright UI 冒烟 4 套件（CI 的 ui-smoke job 自动运行；本地运行需先 `npx playwright install chromium`） |
 
-UI 套件运行前需初始化测试账号（直连测试库，勿指向生产库）：
+建议先用[原生 MySQL 验收入口](commercial-readiness.md#可重复验收)建立自动回收的随机库。单独运行下面的旧版冒烟脚本时，先准备已完成迁移和测试种子导入的本机临时库，并在独立进程启动连接到该库的本地测试服务。
+
+测试脚本只使用显式提供的 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`。本机库名必须为 `auth_system_acceptance_` 加一个随机十六进制后缀。账号种子和卡密回归的 SQL 会话、日期转换均使用 `+08:00`，与应用一致。UTC 主机也无需修改系统时区或数据库全局时区。
 
 ```bash
 cd e2e-test
-npm ci                # 安装测试依赖（playwright/dotenv/mysql2/bcryptjs）
-node admin-seed.js create          # 创建测试超管
-node admin-seed.js create-normal   # 创建测试普通管理员
-# ... 运行 UI 测试 ...
-node admin-seed.js delete          # 清理
-```
-
-```bash
-cd e2e-test
-E2E_BASE=http://localhost:3100 \
-DB_HOST=127.0.0.1 DB_PORT=33061 DB_USER=auth_admin DB_PASSWORD=... \
+npm ci
+# 在当前终端提前设置以上五个临时库变量
+export E2E_BASE=http://127.0.0.1:3100
 node test-card-flow.js
+node admin-seed.js create
+node admin-seed.js create-normal
+node test-admin.js
+node admin-seed.js delete
 ```
 
-注意：
-
-- 客户端登录和已认证心跳使用独立配额，详见[部署指南](deployment.md)。每组测试使用独立数据库，避免复用凭据和计数。原生 MySQL 环境可运行 [test:local](commercial-readiness.md#可重复验收)。
-- 没有现成数据库时：`docker compose up -d db` 即可在 `127.0.0.1:33061` 起一个带完整 schema 的 MySQL（compose 默认绑定回环）。
+- 多个 UI 套件之间需重新建测试会话，见 `.github/workflows/ci.yml`。仅在一次性测试环境使用固定的测试账号。
+- 客户端登录和已认证心跳使用独立配额，详见[部署指南](deployment.md)。
 - `test-api.js` 需要 `e2e-test/seed-api-test.sql` 预置数据（CI 中自动执行）。
 
 CI（GitHub Actions，`.github/workflows/ci.yml`）：每次 push/PR 自动起 MySQL 8 服务容器、导 schema、构建前端、启动后端并运行两个 API 套件与四个 UI 冒烟套件。
