@@ -160,7 +160,7 @@ WHERE id = 1;
 |---|---|
 | 前端能打开但接口报跨域 | 把前端域名加入 `CORS_ORIGINS`；同源部署则检查反代是否改写了 Host |
 | 登录提示尝试过于频繁 | `/api/public/login` 有 5 次/分钟/IP 限流；检查是否多出口共用 IP |
-| 卡密登录返回 `-1009` 且频繁出现 | 根路径 `/login` 有 10 次/分钟/IP 限流，NAT 后大量用户共用出口 IP 时需调大 `index.js` 中的限流参数 |
+| 卡密登录返回 `-1009` 且频繁出现 | 根据 HTTP 429、503 和业务响应分别核对登录预算和数据库状态，参见流量保护章节 |
 | 时间显示差 8 小时 | 连接池固定 `timezone: '+08:00'`，数据库服务器时区需一致 |
 | 容器 unhealthy | `docker compose logs app` 查看启动日志；多为数据库凭据或网络不通 |
 
@@ -189,3 +189,10 @@ bash server/scripts/offsite-backup.sh restore /secure/restore.sql.gz
 - 浏览器发送 `X-Session-Mode: cookie`，由服务端设置 HttpOnly、SameSite=Strict、生产 Secure 的 `/api` Cookie。前后端请同时更新。脚本可使用 Bearer 流程。密码和图形验证码通过后如收到 `mfa_required`，以相同 IP 和 User-Agent 将 `challenge`、字符串 `code` 发到 `POST /api/public/mfa`，挑战有效 5 分钟，最多 5 次。首次绑定依据返回的 `uri` 或 `secret` 配置验证器。普通登录使用 [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) 六位动态码。恢复码会撤销现有会话并进入重新绑定，成功后替换全部旧码。验证器和恢复码都遗失时，保留审计记录，由有权限的操作员在线下核验身份后走受控恢复流程，勿直接开放绕过验证的入口。参阅 [OWASP 多因素认证建议](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html)。
 - 执行写操作和查看完整卡号时，收到 HTTP 428 与 `STEP_UP`，将本人的密码提交到 `POST /api/admin/step-up` 后重试原请求。复核仅对当前会话有效，3 分钟后过期。完整卡号还需要 `card:export` 及显式 `reveal=1`。敏感操作前写入独立签名审计表，普通日志清理不影响该表。审计服务不可用时拒绝执行，结果写入异常会记录告警。设置 SMTP 及 `SECURITY_ALERT_EMAIL` 接收新登录地址、验证异常和审计故障通知。
 - 首次启用前可单独生成 `AUDIT_KEY`（至少 32 字符），留空时从 `CARD_PEPPER` 分域计算。必须单独托管并备份这些密钥。已有数据时不可直接更改。使用 `node server/scripts/verify-audit.js` 校验链，定期将输出的 `checkpoint` 保存在库外只追加介质，下次设置 `AUDIT_ANCHOR` 为上一次保存的值再校验。缺少独立锚点时无法识别整库回退。生产应将结构化安全日志外送到独立日志平台，并为校验非零退出配置告警。
+
+## 流量保护、告警与交付通知
+
+- 客户端每分钟登录上限为同一出口 240 次，同一出口和应用的单卡 15 次、设备 45 次。另有每出口 40 次失败预算，成功和要求升级的请求在完成时退还预算，处理中的登录暂占预算。心跳独立限制为同一出口 6,000 次、单会话 20 次。计数使用 MySQL，卡号和令牌只参与带密钥摘要。计数失败返回 503，达到上限返回 429，客户端尊重 `Retry-After`。出口规模不同的场所先做容量验收。
+- 采集受限的 `/metrics`。建议使用独立的 `METRICS_TOKEN`、TLS 和监控网段限制。将 [告警示例](./prometheus-alerts.yml) 加入 Prometheus 的规则文件，采集任务名设为 `auth-system`。P95 / P99 是每实例每路由最近 1,000 次请求的样本分位数。阈值为试运行起点，应结合业务峰值调整，接入实际通知并演练。进程存活使用 `/live`，流量就绪使用 `/health`，后者依赖数据库。
+- 本机容量验证使用 `e2e-test/test-resilience.js`，只允许回环地址上已导入 schema 的独立临时库。设置 `E2E_LOAD_SECONDS=1800` 会创建 160 张测试卡，先登录并心跳，再按每 0.5 秒 12 个并发请求执行。结束时只断开测试子进程的数据库代理，验证健康状态和原会话恢复。数据库由测试调用方负责回收。该配置不代表实际生产峰值。
+- 激活、停用、启用、删除与对应的 Webhook 待投记录在同一事务内完成。首次投递在提交后开始，中断后 60 秒租约到期可再投递。接收方先按原始请求体验证签名，再按 `event_id` 去重。相同事件可能多次到达，重试沿用相同正文。成功记录保留 14 天，失败项需处理并补投。在删除 Webhook 前先核对积压，删除会级联移除其投递记录。

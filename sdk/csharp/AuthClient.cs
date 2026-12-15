@@ -4,12 +4,15 @@
 //   var client = new AuthClient("http://your-server:3000", "1460MREWAFMB3XQFEP");
 //   var result = client.Login("Ab3xK9mPq2Rt5W", GetMac());
 //   if (!result.Ok) throw new Exception($"[{result.Errcode}] {result.Message}");
-//   Console.WriteLine($"会话 token: {result.Token}");
+//   Console.WriteLine("登录成功");
 //
 // 接口契约见仓库 docs/openapi.json。
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.IO;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -34,19 +37,21 @@ namespace AuthSystem
             ["-1012"] = "管理员激活配额已满",
         };
 
-        public AuthException(string errcode)
+        public TimeSpan RetryAfter { get; }
+        public AuthException(string errcode, TimeSpan? retryAfter = null)
             : base($"[{errcode}] {(Messages.TryGetValue(errcode, out var m) ? m : "未知错误")}")
         {
             Errcode = errcode;
+            RetryAfter = retryAfter ?? TimeSpan.Zero;
         }
     }
 
     public class LoginResult
     {
-        public bool Ok { get; init; }
-        public string Token { get; init; }
-        public string Errcode { get; init; }
-        public string Message { get; init; }
+        public bool Ok { get; internal set; }
+        public string Token { get; internal set; }
+        public string Errcode { get; internal set; }
+        public string Message { get; internal set; }
     }
 
     public sealed class AuthClient : IDisposable
@@ -58,44 +63,86 @@ namespace AuthSystem
 
         public AuthClient(string baseUrl, string softid)
         {
-            if (string.IsNullOrEmpty(softid) || softid.Length != 18)
+            if (string.IsNullOrEmpty(softid) || !System.Text.RegularExpressions.Regex.IsMatch(softid, @"\A[A-Za-z0-9]{18}\z"))
                 throw new ArgumentException("softid 必须为 18 位字母数字");
             _softid = softid;
-            _http = new HttpClient { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(10) };
+            _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(10) };
         }
 
-        private async Task<Dictionary<string, object>> PostAsync(string path, string json)
+        private async Task<string> SendAsync(string path, string json)
         {
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var resp = await _http.PostAsync(path, content);
-            // 限流（429）与服务端错误统一按 -1009 抛出/返回，与 Python SDK 行为一致
-            if (resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-                throw new AuthException("-1009");
-            var body = await resp.Content.ReadAsStringAsync();
-            return SimpleJson.Parse(body);
+            try
+            {
+                using var content = new StringContent(json, Encoding.UTF8, "application/json");
+                using var resp = await _http.PostAsync(path, content).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                    throw new AuthException("-1009", resp.Headers.RetryAfter?.Delta);
+                return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            }
+            catch (HttpRequestException) { throw new AuthException("-1009"); }
+            catch (TaskCanceledException) { throw new AuthException("-1009"); }
+        }
+
+        private async Task<Response> PostAsync(string path, string json)
+        {
+            var body = await SendAsync(path, json).ConfigureAwait(false);
+            try
+            {
+                using var stream = new MemoryStream(Encoding.UTF8.GetBytes(body));
+                return (Response)new DataContractJsonSerializer(typeof(Response)).ReadObject(stream)
+                    ?? throw new AuthException("-1009");
+            }
+            catch (SerializationException) { throw new AuthException("-1009"); }
         }
 
         /// <summary>卡密登录。成功后 Token 保存在实例属性。</summary>
         public async Task<LoginResult> Login(string card, string mac, string version = null)
         {
-            var json = version != null
+            var json = !string.IsNullOrWhiteSpace(version)
                 ? $"{{\"Softid\":\"{_softid}\",\"Card\":\"{Escape(card)}\",\"Mac\":\"{Escape(mac)}\",\"Version\":\"{Escape(version)}\"}}"
                 : $"{{\"Softid\":\"{_softid}\",\"Card\":\"{Escape(card)}\",\"Mac\":\"{Escape(mac)}\"}}";
             var data = await PostAsync("login", json);
-            if (data.TryGetValue("token", out var token) && token?.ToString().Length > 0)
+            if (!string.IsNullOrEmpty(data.Token))
             {
-                Token = token.ToString();
+                Token = data.Token;
                 return new LoginResult { Ok = true, Token = Token };
             }
-            var errcode = data.TryGetValue("errcode", out var e) ? e.ToString() : "-1009";
-            return new LoginResult { Ok = false, Errcode = errcode };
+            var errcode = data.Errcode ?? "-1009";
+            return new LoginResult { Ok = false, Errcode = errcode, Message = new AuthException(errcode).Message };
         }
 
         public async Task HeartbeatAsync(string card)
         {
             RequireToken();
-            var data = await PostAsync("heartbeat", TokenPayload(card));
-            if (data.ContainsKey("errcode")) throw new AuthException(data["errcode"].ToString());
+            await CheckHeartbeatAsync(TokenPayload(card)).ConfigureAwait(false);
+        }
+
+        private async Task CheckHeartbeatAsync(string payload)
+        {
+            var data = await PostAsync("heartbeat", payload).ConfigureAwait(false);
+            if (data.Errcode == null && data.Result != "1") throw new AuthException("-1009");
+            if (data.Errcode != null) throw new AuthException(data.Errcode);
+        }
+
+        public async Task HeartbeatWithRetryAsync(string card)
+        {
+            RequireToken();
+            var original = Token;
+            var payload = TokenPayload(card);
+            for (var n = 0; ; n++)
+            {
+                if (Token != original) throw new AuthException("-1002");
+                try
+                {
+                    await CheckHeartbeatAsync(payload).ConfigureAwait(false);
+                    return;
+                }
+                catch (AuthException e) when (e.Errcode == "-1009" && n < 3 && e.RetryAfter.TotalSeconds <= 30)
+                {
+                    var wait = Math.Max(1000 << n, e.RetryAfter.TotalMilliseconds);
+                    await Task.Delay((int)wait + (Guid.NewGuid().GetHashCode() & 255)).ConfigureAwait(false);
+                }
+            }
         }
 
         public async Task LogoutAsync(string card)
@@ -109,15 +156,18 @@ namespace AuthSystem
         {
             RequireToken();
             var data = await PostAsync("expiry", TokenPayload(card));
-            if (data.ContainsKey("errcode")) throw new AuthException(data["errcode"].ToString());
-            return data.TryGetValue("expires_at", out var v) ? v.ToString() : "";
+            if (data.Errcode != null) throw new AuthException(data.Errcode);
+            return data.ExpiresAt ?? "";
         }
 
         public async Task<string> LatestVersionAsync()
         {
             var data = await PostAsync("version", $"{{\"Softid\":\"{_softid}\"}}");
-            return data.TryGetValue("version", out var v) ? v.ToString() : "1.0.0";
+            return data.Version ?? "1.0.0";
         }
+
+        public Task<string> AnnouncementAsync() =>
+            SendAsync("announcement", "{\"Softid\":\"" + _softid + "\"}");
 
         private string TokenPayload(string card) =>
             $"{{\"Softid\":\"{_softid}\",\"Card\":\"{Escape(card)}\",\"Token\":\"{Escape(Token ?? "")}\"}}";
@@ -127,63 +177,31 @@ namespace AuthSystem
             if (Token == null) throw new AuthException("-1002");
         }
 
-        private static string Escape(string s) =>
-            s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        private static string Escape(string s)
+        {
+            var result = new StringBuilder();
+            foreach (var c in s)
+            {
+                if (c < 32) result.Append("\\u").Append(((int)c).ToString("x4"));
+                else
+                {
+                    if (c == '"' || c == '\\') result.Append('\\');
+                    result.Append(c);
+                }
+            }
+            return result.ToString();
+        }
 
         public void Dispose() => _http.Dispose();
-    }
 
-    // 极简 JSON 解析（仅本 SDK 所需的扁平对象结构；复杂场景请换 System.Text.Json）
-    internal static class SimpleJson
-    {
-        public static Dictionary<string, object> Parse(string json)
+        [DataContract]
+        private class Response
         {
-            var dict = new Dictionary<string, object>();
-            var i = 0;
-            SkipWs(json, ref i);
-            Expect(json, ref i, '{');
-            SkipWs(json, ref i);
-            if (Peek(json, i) == '}') return dict;
-            while (true)
-            {
-                SkipWs(json, ref i);
-                var key = ParseString(json, ref i);
-                SkipWs(json, ref i);
-                Expect(json, ref i, ':');
-                SkipWs(json, ref i);
-                dict[key] = Peek(json, i) == '"' ? ParseString(json, ref i) : ParseLiteral(json, ref i);
-                SkipWs(json, ref i);
-                if (Peek(json, i) == ',') { i++; continue; }
-                Expect(json, ref i, '}');
-                break;
-            }
-            return dict;
-        }
-
-        private static char Peek(string s, int i) => s[i];
-        private static void SkipWs(string s, ref int i) { while (i < s.Length && char.IsWhiteSpace(s[i])) i++; }
-        private static void Expect(string s, ref int i, char c) { if (s[i] != c) throw new FormatException($"期望 {c} @ {i}"); i++; }
-
-        private static string ParseString(string s, ref int i)
-        {
-            Expect(s, ref i, '"');
-            var sb = new StringBuilder();
-            while (s[i] != '"')
-            {
-                if (s[i] == '\\') { i++; sb.Append(s[i] == 'n' ? '\n' : s[i]); }
-                else sb.Append(s[i]);
-                i++;
-            }
-            i++;
-            return sb.ToString();
-        }
-
-        private static object ParseLiteral(string s, ref int i)
-        {
-            var start = i;
-            while (i < s.Length && s[i] != ',' && s[i] != '}') i++;
-            var lit = s.Substring(start, i - start).Trim();
-            return lit;
+            [DataMember(Name="token")] public string Token { get; set; }
+            [DataMember(Name="errcode")] public string Errcode { get; set; }
+            [DataMember(Name="result")] public string Result { get; set; }
+            [DataMember(Name="version")] public string Version { get; set; }
+            [DataMember(Name="expires_at")] public string ExpiresAt { get; set; }
         }
     }
 }

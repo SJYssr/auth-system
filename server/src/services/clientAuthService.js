@@ -6,6 +6,7 @@ const pool = require('../config/db');
 const crypto = require('crypto');
 const { reserveCapacity } = require('../utils/sales');
 const semver = require('../utils/semver');
+const transaction = require('../utils/transaction');
 const webhookService = require('./webhookService');
 const cardCrypto = require('../utils/cardCrypto');
 const offlineAuthService = require('./offlineAuthService');
@@ -46,33 +47,29 @@ function expireTime(cardType, points, startTime) {
  * @throws {Error} 错误码作为错误消息
  */
 async function cardLogin(softid, card, mac, version, ip) {
-  // 1. 查应用
-  const [apps] = await pool.execute(
-    'SELECT id, app_name, force_update, min_supported_version, version, status FROM apps WHERE softid = ?',
-    [softid]
-  );
-  if (apps.length === 0) throw new Error('-1007'); // 应用不存在
-  const app = apps[0];
-  if (app.status !== 'enabled') throw new Error('-1007');
+  // A card row is the serialization point. READ COMMITTED avoids a gap lock
+  // on an absent license blocking simultaneous first use of unrelated cards.
+  const issued = await transaction(async conn => {
+    // 1. 查应用
+    const [apps] = await conn.execute(
+      'SELECT id, app_name, force_update, min_supported_version, version, status FROM apps WHERE softid = ? FOR SHARE',
+      [softid]
+    );
+    if (apps.length === 0) throw new Error('-1007'); // 应用不存在
+    const app = apps[0];
+    if (app.status !== 'enabled') throw new Error('-1007');
 
-  // 2. 强制更新检查（SemVer 数值比较，替代字符串 !== 判断）
-  //    min_supported_version 优先；未设置时回退到 apps.version 作为最低版本。
-  //    客户端版本 >= 最低版本即放行，低于则 -1008 强制更新。
-  if (app.force_update === 1 && version) {
-    const minVersion = app.min_supported_version || app.version;
-    if (semver.lt(version, minVersion)) {
-      throw new Error('-1008'); // 客户端版本低于最低支持版本，需强制更新
+    // 2. 强制更新检查（SemVer 数值比较，替代字符串 !== 判断）
+    //    min_supported_version 优先；未设置时回退到 apps.version 作为最低版本。
+    //    客户端版本 >= 最低版本即放行，低于则 -1008 强制更新。
+    if (app.force_update === 1) {
+      const minVersion = app.min_supported_version || app.version;
+      if (!semver.meetsMinimum(version, minVersion)) {
+        throw new Error('-1008'); // 客户端版本低于最低支持版本，需强制更新
+      }
     }
-  }
 
-  // 3. 用事务+行锁处理卡密验证
-  // 注意：错误路径只 throw，由统一的 catch 回滚、finally 释放连接，
-  // 避免旧实现中「提前 release 后外层 catch 再次 rollback/release 已归还连接」的连接池污染问题
-  const conn = await pool.getConnection();
-  let activatedPayload = null; // 首激成功后异步推送 webhook（不阻塞登录响应）
-  try {
-    await conn.beginTransaction();
-
+    let activatedPayload = null;
     // 行锁查卡密（通过 HMAC 哈希查询，不明文查找）
     const [cards] = await conn.execute(
       'SELECT id, app_id, card_ciphertext, status, quota_reserved, policy_snapshot, retired_at, is_activated, points, card_type, mac, expires_at, token_expires_at, login_count, token, version, owner_id ' +
@@ -164,20 +161,12 @@ async function cardLogin(softid, card, mac, version, ip) {
         : license.expires_at || effectiveExpiresAt
     });
 
-    await conn.commit();
-    if (activatedPayload) {
-      recordCardActivation();
-      webhookService.emit('card.activated', activatedPayload);
-    }
-
-    return { token, license: licenseCredential };
-
-  } catch (err) {
-    await conn.rollback().catch(() => { /* 回滚失败不掩盖原始错误 */ });
-    throw err;
-  } finally {
-    conn.release();
-  }
+    const jobs = activatedPayload ? await webhookService.enqueue(conn,'card.activated',activatedPayload) : [];
+    return {token,license:licenseCredential,jobs,activated:!!activatedPayload};
+  });
+  if (issued.activated) recordCardActivation();
+  webhookService.dispatch(issued.jobs);
+  return {token:issued.token,license:issued.license};
 }
 
 /**

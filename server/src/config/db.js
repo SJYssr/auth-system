@@ -35,4 +35,6 @@ pool.pool.on('connection', (conn) => {
   conn.query("SET time_zone = '+08:00'");
 });
 
+pool.pool.on('enqueue', require('../utils/observability').recordPoolEnqueue);
+
 module.exports = pool;

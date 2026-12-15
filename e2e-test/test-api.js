@@ -12,7 +12,7 @@ async function j(method, path, body, headers = {}) {
     body: body ? JSON.stringify(body) : undefined
   });
   let data = null;
-  try { data = await res.json(); } catch { /* non-json */ }
+  try { data = path === '/announcement' ? await res.text() : await res.json(); } catch { /* non-json */ }
   return { status: res.status, data };
 }
 
@@ -63,7 +63,7 @@ async function j(method, path, body, headers = {}) {
   record('POST /expiry 非法参数→errcode', r.data?.errcode !== undefined, `errcode=${r.data?.errcode}`);
 
   r = await j('POST', '/announcement', { Softid: '1460MREWAFMB3XQFEP' });
-  record('POST /announcement', r.data !== null, JSON.stringify(r.data).slice(0, 80));
+  record('POST /announcement text/plain', r.data === 'e2e公告', JSON.stringify(r.data).slice(0, 80));
 
   // ===== 后台管理 API =====
   // 登录需图形验证码（一次性，无法逆向）。改为检查未授权访问被正确拦截。

@@ -179,7 +179,7 @@ function buildAllowedOrigins(publicIp) {
   app.use(observability.requestIdMiddleware);
 
   // 限流统一走 MySQL 共享存储（rate_limits 表）：多实例部署共享计数，
-  // 单实例下计数也不再随重启清零；存储故障时 fail-open 放行（见 utils/rateLimitStore.js）
+  // 存储无法计数时返回可重试的 503
   const MySQLStore = require('./utils/rateLimitStore');
 
   // 全局限流（仅 API 路径：静态资源不占配额）
@@ -268,25 +268,7 @@ function buildAllowedOrigins(publicIp) {
     res.type('text/plain').send(observability.prometheusMetrics());
   });
 
-  // 客户端卡密 API 限流（挂载在根路径，不被 /api/public 限流覆盖）
-  app.post(
-    ['/announcement', '/version', '/login', '/logout', '/heartbeat', '/download', '/usage', '/purchase', '/expiry'],
-    rateLimit({
-      windowMs: 60 * 1000,
-      max: 60,
-      store: new MySQLStore('root'),
-      keyGenerator: (req) => ipKeyGenerator(req.ip),
-      handler: (req, res) => res.status(429).json({ errcode: '-1009' })
-    })
-  );
-  // 卡密登录接口严格限流，防暴力枚举卡密
-  app.post('/login', rateLimit({
-    windowMs: 60 * 1000,
-    max: 10,
-    store: new MySQLStore('root-login'),
-    keyGenerator: (req) => ipKeyGenerator(req.ip),
-    handler: (req, res) => res.status(429).json({ errcode: '-1009' })
-  }));
+  require('./middleware/clientRateLimits')(app);
 
   // 超管初始化接口：仅接受带外 SETUP_TOKEN（服务端环境变量），
   // 不再提供任何“查询/下发 setup token”的 GET 接口——token 绝不进 HTTP 响应。
@@ -343,7 +325,8 @@ function buildAllowedOrigins(publicIp) {
   // 全局错误处理（body-parser 的 400 等带 status 的错误透传状态码）
   app.use((err, req, res, _next) => {
     const status = err.status || err.statusCode || 500;
-    if (status >= 500) console.error('未捕获错误:', err);
+    if (status === 503) res.set('Retry-After', '5');
+    if (status >= 500 && err.code !== 'RATE_STORE_UNAVAILABLE') console.error('请求处理失败', err.code || 'internal_error');
     res.status(status).json({
       success: false,
       message: status >= 500 ? '服务器内部错误' : '请求格式错误',

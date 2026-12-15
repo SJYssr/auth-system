@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -21,26 +22,52 @@ type AuthSystemClient struct {
 
 func NewAuthSystemClient(baseURL string) *AuthSystemClient {
 	return &AuthSystemClient{
-		BaseURL: baseURL,
+		BaseURL: strings.TrimRight(baseURL, "/"),
 		Timeout: 10 * time.Second,
-		client:  &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
 
+type HTTPError struct {
+	Status int
+	RetryAfter string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d", e.Status)
+}
+
 func (c *AuthSystemClient) post(path string, body map[string]interface{}) (map[string]interface{}, error) {
-	jsonBody, _ := json.Marshal(body)
+	if path == "/login" && body["Version"] == "" {
+		delete(body, "Version")
+	}
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
 	url := c.BaseURL + path
 	req, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.client.Do(req)
+	client := *c.client
+	client.Timeout = c.Timeout
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{resp.StatusCode, resp.Header.Get("Retry-After")}
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if path == "/announcement" {
+		return map[string]interface{}{"announcement":string(data)}, nil
+	}
 	var result map[string]interface{}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("解析响应失败: %w", err)

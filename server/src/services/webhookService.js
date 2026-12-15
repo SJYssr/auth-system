@@ -2,7 +2,7 @@
  * Webhook 事件系统：卡密生命周期事件（激活/禁用/启用/删除）推送到开发者 URL。
  * 投递使用 HMAC-SHA256 签名（X-Webhook-Signature: sha256=<hex>），接收方可验签防伪造。
  * 每次投递写入 webhook_deliveries 记录；失败按指数退避自动重试（见 RETRY_DELAY_SECONDS），
- * 重试扫描用 FOR UPDATE ... SKIP LOCKED 认领，多实例部署不会重复投递。
+ * 重试扫描用 FOR UPDATE ... SKIP LOCKED 认领，投递语义为至少一次，接收方按 event_id 去重。
  */
 const crypto = require('crypto');
 const http = require('http');
@@ -139,7 +139,7 @@ function postJson(url, body, headers) {
 }
 
 /** 执行一次投递并把结果写回投递记录；失败按退避计划下次重试，重试耗尽标记 failed */
-async function attemptDelivery(deliveryId, hook, body, event) {
+async function attemptDelivery({id:deliveryId,hook,body,event,lease,eventId,attempts:prior}) {
   // 投递前实时校验 DNS（防 DNS rebinding）
   const ssrfError = await validateForDelivery(hook.url);
   let result;
@@ -150,16 +150,16 @@ async function attemptDelivery(deliveryId, hook, body, event) {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(body),
       'X-Webhook-Event': event,
+      'X-Webhook-Id': eventId || 'legacy-' + deliveryId,
       'X-Webhook-Signature': sign(hook.secret, body)
     });
   }
-  const [rows] = await pool.execute('SELECT attempts FROM webhook_deliveries WHERE id = ?', [deliveryId]);
-  const attempts = Number(rows[0]?.attempts || 0) + 1;
+  const attempts = Number(prior)+1;
   if (result.ok) {
     const [updated] = await pool.execute(
       "UPDATE webhook_deliveries SET status = 'success', attempts = ?, last_status_code = ?, " +
-      "delivered_at = NOW(), next_retry_at = NULL, last_error = NULL WHERE id = ? AND status = 'pending'",
-      [attempts, result.statusCode ?? null, deliveryId]
+      "delivered_at = NOW(), next_retry_at = NULL, last_error = NULL, lease_token=NULL WHERE id = ? AND status = 'pending' AND lease_token=?",
+      [attempts, result.statusCode ?? null, deliveryId, lease]
     );
     if (updated.affectedRows === 1) recordWebhookStatus('success');
     return result;
@@ -167,10 +167,10 @@ async function attemptDelivery(deliveryId, hook, body, event) {
   const exhausted = attempts >= MAX_ATTEMPTS;
   const errorMsg = String(result.error || `HTTP ${result.statusCode ?? '无响应'}`).slice(0, 500);
   const [updated] = await pool.execute(
-    "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_status_code = ?, last_error = ?, next_retry_at = ? " +
-    "WHERE id = ? AND status = 'pending' AND attempts = ?",
+    "UPDATE webhook_deliveries SET status = ?, attempts = ?, last_status_code = ?, last_error = ?, next_retry_at = ?, lease_token=NULL " +
+    "WHERE id = ? AND status = 'pending' AND lease_token = ?",
     [exhausted ? 'failed' : 'pending', attempts, result.statusCode ?? null, errorMsg,
-     exhausted ? null : new Date(Date.now() + retryDelaySeconds(attempts) * 1000), deliveryId, attempts - 1]
+     exhausted ? null : new Date(Date.now() + retryDelaySeconds(attempts) * 1000), deliveryId, lease]
   );
   if (exhausted && updated.affectedRows === 1) {
     recordWebhookStatus('failed');
@@ -179,80 +179,67 @@ async function attemptDelivery(deliveryId, hook, body, event) {
   return result;
 }
 
-/** 事件入队：写投递记录后立即尝试首次投递（不阻塞业务路径） */
-async function queueDelivery(hook, event, data) {
-  const body = JSON.stringify({ event, timestamp: new Date().toISOString(), data });
-  const [result] = await pool.execute(
-    "INSERT INTO webhook_deliveries (webhook_id, event, payload, status, next_retry_at) VALUES (?, ?, ?, 'pending', NOW())",
-    [hook.id, event, body]
-  );
-  recordWebhookStatus('pending');
-  attemptDelivery(result.insertId, hook, body, event).catch(err => {
-    console.error(`webhook 投递异常: delivery=${result.insertId} ${err.message}`);
-  });
+// Reserve the first delivery inside the business transaction. A crash before
+// dispatch leaves a durable record the retry worker can claim after lease expiry.
+async function insertDelivery(conn,hook,event,body,eventId) {
+  const lease = crypto.randomUUID();
+  const [result] = await conn.execute(
+    "INSERT INTO webhook_deliveries(webhook_id,event,event_id,payload,status,next_retry_at,lease_token) " +
+    "VALUES(?,?,?,?,'pending',DATE_ADD(NOW(),INTERVAL ? SECOND),?)",
+    [hook.id,event,eventId,body,LEASE_SECONDS,lease]);
+  return {id:result.insertId,hook,event,eventId,body,lease,attempts:0};
 }
 
-/**
- * 广播事件：查启用且订阅了该事件的 webhook 并发投递。
- * 调用方不 await（不阻塞业务路径），入队/首投失败只记控制台。
- */
-async function emit(event, data) {
+async function enqueue(conn,event,data) {
+  const [hooks] = await conn.execute(
+    "SELECT id,url,secret,events FROM webhooks WHERE app_id=? AND status='enabled'",[data.app_id]);
+  const eventId = crypto.randomUUID();
+  const body = JSON.stringify({event,event_id:eventId,timestamp:new Date().toISOString(),data});
+  const pending = [];
+  for (const hook of hooks) {
+    const events = Array.isArray(hook.events) ? hook.events : JSON.parse(hook.events || '[]');
+    if (events.includes(event)) pending.push(await insertDelivery(conn,hook,event,body,eventId));
+  }
+  return pending;
+}
+
+async function deliver(job) {
   try {
-    const [hooks] = await pool.execute(
-      "SELECT id, url, secret, events FROM webhooks WHERE app_id = ? AND status = 'enabled'",
-      [data.app_id]
-    );
-    for (const hook of hooks) {
-      let events = [];
-      try { events = JSON.parse(hook.events || '[]'); } catch { events = []; }
-      if (!events.includes(event)) continue;
-      await queueDelivery(hook, event, data);
-    }
+    await attemptDelivery(job);
   } catch (err) {
-    console.error('webhook emit 失败:', err.message);
+    console.error('webhook 投递异常',job.id,err.code || 'delivery_error');
   }
 }
 
-/**
- * 重试扫描 worker：认领到期任务（SKIP LOCKED 多实例安全）并逐条重投。
- * 认领即把 next_retry_at 推进一个租约期，投递在事务外进行，不长时间持锁。
- */
+// Do not perform network I/O under SQL locks or keep an unbounded in-process queue.
+// Excess work stays in the durable queue for a subsequent scan.
+const active = new Set();
+function dispatch(jobs) {
+  for (const job of jobs) {
+    recordWebhookStatus('pending');
+    if (active.size >= 12) continue;
+    const task = deliver(job).finally(()=>active.delete(task));
+    active.add(task);
+  }
+}
+
 async function processRetries() {
-  const conn = await pool.getConnection();
-  let claimed;
-  try {
-    await conn.beginTransaction();
-    [claimed] = await conn.execute(
-      "SELECT d.id, d.event, d.payload, w.url, w.secret FROM webhook_deliveries d " +
-      "JOIN webhooks w ON w.id = d.webhook_id AND w.status = 'enabled' " +
-      "WHERE d.status = 'pending' AND d.next_retry_at IS NOT NULL AND d.next_retry_at <= NOW() " +
-      'ORDER BY d.id LIMIT ? FOR UPDATE OF d SKIP LOCKED',
-      [String(SCAN_BATCH)]
-    );
-    if (claimed.length > 0) {
-      const ids = claimed.map(r => r.id);
-      await conn.query(
-        `UPDATE webhook_deliveries SET next_retry_at = DATE_ADD(NOW(), INTERVAL ${LEASE_SECONDS} SECOND) ` +
-        `WHERE id IN (${ids.map(() => '?').join(',')})`,
-        ids
-      );
-    }
-    await conn.commit();
-  } catch (err) {
-    await conn.rollback().catch(() => { /* 回滚失败不掩盖原始错误 */ });
-    conn.release();
-    console.error('webhook 重试认领失败:', err.message);
-    return;
-  }
-  conn.release();
-  for (const row of claimed || []) {
-    const hook = { id: row.id, url: row.url, secret: row.secret };
-    try {
-      await attemptDelivery(row.id, hook, row.payload, row.event);
-    } catch (err) {
-      console.error(`webhook 重投异常: delivery=${row.id} ${err.message}`);
-    }
-  }
+  const claimed = await require('../utils/transaction')(async conn=>{
+    const [rows] = await conn.query(
+      "SELECT d.id,d.event,d.event_id,d.attempts,d.webhook_id,d.payload,w.url,w.secret FROM webhook_deliveries d " +
+      "JOIN webhooks w ON w.id=d.webhook_id AND w.status='enabled' " +
+      "WHERE d.status='pending' AND d.next_retry_at<=NOW() " +
+      "ORDER BY d.next_retry_at,d.id LIMIT ? FOR UPDATE OF d SKIP LOCKED",[SCAN_BATCH]);
+    if (!rows.length) return [];
+    const lease = crypto.randomUUID();
+    await conn.query("UPDATE webhook_deliveries SET lease_token=?,next_retry_at=DATE_ADD(NOW(),INTERVAL ? SECOND) WHERE id IN (?)",
+      [lease,LEASE_SECONDS,rows.map(row=>row.id)]);
+    return rows.map(row=>({
+      id:row.id, event:row.event, eventId:row.event_id, body:row.payload, attempts:row.attempts, lease,
+      hook:{id:row.webhook_id,url:row.url,secret:row.secret}
+    }));
+  });
+  for (let i=0;i<claimed.length;i+=5) await Promise.all(claimed.slice(i,i+5).map(deliver));
 }
 
 let scanTimer = null;
@@ -266,6 +253,8 @@ function startRetryWorker() {
     scanning = true;
     try {
       await processRetries();
+    } catch (err) {
+      console.error('webhook 重试暂停', err.code || 'retry_error');
     } finally {
       scanning = false;
     }
@@ -279,7 +268,7 @@ function stopRetryWorker() {
 
 /** 清理过期投递记录（由入口的定时任务周期调用） */
 async function cleanupDeliveries() {
-  await pool.execute('DELETE FROM webhook_deliveries WHERE created_at < NOW() - INTERVAL ? DAY', [String(RETENTION_DAYS)]);
+  await pool.execute("DELETE FROM webhook_deliveries WHERE status = 'success' AND delivered_at < NOW() - INTERVAL ? DAY", [String(RETENTION_DAYS)]);
 }
 
 /** 投递记录分页列表（owner 隔离，不含 payload 正文） */
@@ -289,7 +278,7 @@ async function getDeliveries(webhookId, operator, page = 1, pageSize = 20) {
   if (!operator.is_superuser && Number(hook.owner_id) !== Number(operator.id)) throw new Error('无权操作该webhook');
   const offset = (page - 1) * pageSize;
   const [rows] = await pool.execute(
-    'SELECT id, event, status, attempts, last_status_code, last_error, next_retry_at, delivered_at, created_at ' +
+    'SELECT id, event, event_id, status, attempts, last_status_code, last_error, next_retry_at, delivered_at, created_at ' +
     'FROM webhook_deliveries WHERE webhook_id = ? ORDER BY id DESC LIMIT ? OFFSET ?',
     [webhookId, String(pageSize), String(offset)]
   );
@@ -306,8 +295,8 @@ async function retryDelivery(webhookId, deliveryId, operator) {
   if (!hook) throw new Error('webhook不存在');
   if (!operator.is_superuser && Number(hook.owner_id) !== Number(operator.id)) throw new Error('无权操作该webhook');
   const [upd] = await pool.execute(
-    "UPDATE webhook_deliveries SET status = 'pending', attempts = 0, next_retry_at = NOW() " +
-    "WHERE id = ? AND webhook_id = ? AND status IN ('pending', 'failed')",
+    "UPDATE webhook_deliveries SET status = 'pending', attempts = 0, lease_token=NULL, next_retry_at = NOW() " +
+    "WHERE id = ? AND webhook_id = ? AND (status='failed' OR (status='pending' AND (lease_token IS NULL OR next_retry_at<=NOW())))",
     [deliveryId, webhookId]
   );
   if (upd.affectedRows !== 1) throw new Error('投递记录不存在或不可重试');
@@ -319,13 +308,11 @@ async function sendTest(id, operator) {
   const hook = await getById(id);
   if (!hook) throw new Error('webhook不存在');
   if (!operator.is_superuser && Number(hook.owner_id) !== Number(operator.id)) throw new Error('无权操作该webhook');
-  const body = JSON.stringify({ event: 'ping', timestamp: new Date().toISOString(), data: { webhook_id: hook.id } });
-  const [result] = await pool.execute(
-    "INSERT INTO webhook_deliveries (webhook_id, event, payload, status, next_retry_at) VALUES (?, 'ping', ?, 'pending', NOW())",
-    [hook.id, body]
-  );
+  const eventId = crypto.randomUUID();
+  const body = JSON.stringify({event:'ping',event_id:eventId,timestamp:new Date().toISOString(),data:{webhook_id:hook.id}});
+  const job = await insertDelivery(pool,hook,'ping',body,eventId);
   recordWebhookStatus('pending');
-  const r = await attemptDelivery(result.insertId, hook, body, 'ping');
+  const r = await attemptDelivery(job);
   if (!r.ok) throw new Error('测试事件投递失败（检查 URL 可达性）');
   return true;
 }
@@ -334,7 +321,7 @@ module.exports = {
   EVENTS, MAX_ATTEMPTS, RETRY_DELAY_SECONDS, RETENTION_DAYS,
   generateSecret, sign, retryDelaySeconds,
   create, update, remove, getList, getById,
-  emit, sendTest, normalizeEvents,
+  enqueue, dispatch, sendTest, normalizeEvents,
   processRetries, startRetryWorker, stopRetryWorker,
   cleanupDeliveries, getDeliveries, retryDelivery
 };

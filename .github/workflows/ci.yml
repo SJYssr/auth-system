@@ -201,12 +201,20 @@ jobs:
           npm ci --prefix client
           npm ci --prefix e2e-test
           cd e2e-test && npx playwright install --with-deps chromium
+      - name: SDK 契约依赖及生成校验
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install 'requests>=2.32,<3'
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          node server/scripts/generate-sdk.js
+          git diff --exit-code -- sdk
       - name: 商业流程、浏览器及已发布版本升级
         run: npm --prefix e2e-test run test:commercial
         env:
           E2E_LEGACY_SCHEMA: '1'
           E2E_COMMERCIAL_UI: '1'
           E2E_FULL_FLOW: '1'
+          E2E_SDK: '1'
 
   disaster-recovery:
     runs-on: ubuntu-latest

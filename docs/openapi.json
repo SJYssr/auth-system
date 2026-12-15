@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "卡密认证系统 — 客户端 API",
-    "description": "客户端卡密认证 SDK 集成契约。所有接口均为 POST，请求体使用大写首字母字段名（Softid, Card, Mac, Version, Token），响应为 JSON。",
+    "description": "客户端卡密认证 SDK 集成契约。所有接口均为 POST，请求体使用大写首字母字段名（Softid, Card, Mac, Version, Token），公告返回 text/plain，其余响应为 JSON。",
     "version": "1.3.0",
     "contact": { "name": "AuthSystem", "url": "https://github.com/auth-system" }
   },
@@ -34,7 +34,7 @@
       },
       "Version": {
         "type": "string",
-        "description": "客户端版本号（SemVer）",
+        "description": "客户端稳定版本号 x.y.z，启用强制更新时必传，缺失或不合规返回 -1008",
         "example": "1.2.0"
       },
       "Token": {

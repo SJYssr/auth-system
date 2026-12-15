@@ -139,6 +139,10 @@
             inactive-text="普通"
           />
         </el-form-item>
+        <el-form-item v-if="form.force_update" label="最低版本" prop="min_supported_version">
+          <el-input v-model.trim="form.min_supported_version" placeholder="留空则使用当前版本，如 1.0.0" />
+          <small>客户端须提供 x.y.z 格式的版本号，未提供将拒绝登录。</small>
+        </el-form-item>
         <el-form-item label="开发者" prop="developer">
           <el-input v-model="form.developer" placeholder="请输入开发者名称" />
         </el-form-item>
@@ -320,8 +324,11 @@ const rules = {
     { required: true, message: '请输入应用名称', trigger: 'blur' },
     { min: 2, max: 50, message: '长度在 2 到 50 个字符', trigger: 'blur' }
   ],
+  min_supported_version: [
+    { pattern: /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/, message: '请使用 x.y.z 版本格式', trigger: 'blur' }
+  ],
   version: [
-    { required: true, message: '请输入版本号', trigger: 'blur' }
+    { required: true, pattern: /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/, message: '请使用 x.y.z 版本格式', trigger: 'blur' }
   ],
   status: [
     { required: true, message: '请选择状态', trigger: 'change' }
@@ -342,6 +349,7 @@ const form = ref({
   description: '',
   version: '1.0.0',
   version_name: '',
+  min_supported_version: '',
   developer: '',
   category_id: null,
   icon_url: '',
@@ -360,6 +368,7 @@ const handleAdd = () => {
     description: '',
     version: '1.0.0',
     version_name: '',
+    min_supported_version: '',
     developer: '',
     category_id: null,
     icon_url: '',
@@ -380,6 +389,7 @@ const handleEdit = (row) => {
     description: row.description || '',
     version: row.version || '1.0.0',
     version_name: row.version_name || '',
+    min_supported_version: row.min_supported_version || '',
     developer: row.developer || '',
     category_id: row.category_id ?? null,
     icon_url: row.icon_url || '',

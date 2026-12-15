@@ -243,3 +243,12 @@ test('cardSuffix / maskCard 正确', () => {
   assert.strictEqual(cardCrypto.cardSuffix(''), '');
   assert.strictEqual(cardCrypto.maskCard(null), '');
 });
+
+test('forced releases disallow missing, invalid and prerelease versions', () => {
+  for (const version of [undefined, null, false, '', '1.0', '1.1.0beta', '1.0.0-beta', '01.0.0', '1.2.000', '999999999999999999999.2.3']) {
+    assert.equal(semver.meetsMinimum(version, '1.0.0'), false);
+  }
+  assert.equal(semver.meetsMinimum('1.0.0', 'invalid'), false);
+  assert.equal(semver.meetsMinimum('1.1.0', '1.1.0'), true);
+  assert.equal(semver.meetsMinimum('1.10.0', '1.9.0'), true);
+});

@@ -4,7 +4,7 @@
 //   var client = new AuthClient("http://your-server:3000", "1460MREWAFMB3XQFEP");
 //   var result = client.login("Ab3xK9mPq2Rt5W", getMac());
 //   if (!result.ok()) throw new RuntimeException("[" + result.errcode() + "] 登录失败");
-//   System.out.println("会话 token: " + result.token());
+//   System.out.println("登录成功");
 //
 // 接口契约见仓库 docs/openapi.json。
 package authsystem;
@@ -39,22 +39,35 @@ public class AuthClient {
     /** 业务错误。errcode 含义见 MESSAGES。 */
     public static class AuthException extends RuntimeException {
         public final String errcode;
-        public AuthException(String errcode) {
+        public final long retryAfterSeconds;
+        public AuthException(String errcode) { this(errcode, 0); }
+        public AuthException(String errcode, long retryAfterSeconds) {
             super("[" + errcode + "] " + MESSAGES.getOrDefault(errcode, "未知错误"));
             this.errcode = errcode;
+            this.retryAfterSeconds = retryAfterSeconds;
         }
     }
 
     /** 登录结果。 */
-    public record LoginResult(boolean ok, String token, String errcode) {}
+    public static final class LoginResult {
+        private final boolean ok;
+        private final String token;
+        private final String errcode;
+        public LoginResult(boolean ok, String token, String errcode) {
+            this.ok = ok; this.token = token; this.errcode = errcode;
+        }
+        public boolean ok() { return ok; }
+        public String token() { return token; }
+        public String errcode() { return errcode; }
+    }
 
     private final HttpClient http;
     private final String baseUrl;
     private final String softid;
-    private String token;
+    private volatile String token;
 
     public AuthClient(String baseUrl, String softid) {
-        if (softid == null || softid.length() != 18) {
+        if (softid == null || !softid.matches("[A-Za-z0-9]{18}")) {
             throw new IllegalArgumentException("softid 必须为 18 位字母数字");
         }
         this.baseUrl = baseUrl.replaceAll("/$", "") + "/";
@@ -63,11 +76,13 @@ public class AuthClient {
     }
 
     /** 卡密登录。成功后 token 保存在实例字段。 */
+    public LoginResult login(String card, String mac) { return login(card, mac, null); }
+
     public LoginResult login(String card, String mac, String version) {
         StringBuilder json = new StringBuilder()
             .append("{\"Softid\":\"").append(esc(softid)).append("\",\"Card\":\"").append(esc(card))
             .append("\",\"Mac\":\"").append(esc(mac)).append("\"");
-        if (version != null) json.append(",\"Version\":\"").append(esc(version)).append("\"");
+        if (version != null && !version.isBlank()) json.append(",\"Version\":\"").append(esc(version)).append("\"");
         json.append("}");
         Map<String, Object> data = post("login", json.toString());
         Object t = data.get("token");
@@ -82,6 +97,27 @@ public class AuthClient {
         requireToken();
         Map<String, Object> data = post("heartbeat", tokenPayload(card));
         if (data.containsKey("errcode")) throw new AuthException(str(data.get("errcode"), "-1009"));
+        if (!"1".equals(data.get("result"))) throw new AuthException("-1009");
+    }
+
+    /** Retry only temporary heartbeat failures. Never retry a login or extend a license locally. */
+    public void heartbeatWithRetry(String card) throws InterruptedException {
+        String original = token;
+        requireToken();
+        String body = tokenPayload(card);
+        for (int n = 0; ; n++) {
+            if (!original.equals(token)) throw new AuthException("-1002");
+            try {
+                Map<String,Object> data = post("heartbeat",body);
+                if (data.containsKey("errcode")) throw new AuthException(str(data.get("errcode"), "-1009"));
+                if (!"1".equals(data.get("result"))) throw new AuthException("-1009");
+                return;
+            } catch (AuthException e) {
+                if (!"-1009".equals(e.errcode) || n >= 3 || e.retryAfterSeconds > 30) throw e;
+                Thread.sleep(Math.max(1000L << n, e.retryAfterSeconds*1000)
+                    + java.util.concurrent.ThreadLocalRandom.current().nextInt(250));
+            }
+        }
     }
 
     public void logout(String card) {
@@ -99,6 +135,10 @@ public class AuthClient {
         return v == null ? "" : v.toString();
     }
 
+    public String announcement() {
+        return send("announcement", "{\"Softid\":\"" + esc(softid) + "\"}");
+    }
+
     /** 获取最新版本号。 */
     public String latestVersion() {
         Map<String, Object> data = post("version", "{\"Softid\":\"" + esc(softid) + "\"}");
@@ -108,6 +148,14 @@ public class AuthClient {
 
     // ===== 内部 =====
     private Map<String, Object> post(String path, String json) {
+        try {
+            return SimpleJson.parse(send(path,json));
+        } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+            throw new AuthException("-1009");
+        }
+    }
+
+    private String send(String path, String json) {
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(baseUrl + path))
             .header("Content-Type", "application/json")
@@ -117,14 +165,19 @@ public class AuthClient {
         HttpResponse<String> response;
         try {
             response = http.send(request, HttpResponse.BodyHandlers.ofString());
-        } catch (IOException | InterruptedException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AuthException("-1009");
+        } catch (IOException e) {
             throw new AuthException("-1009");
         }
-        // 限流（429）与服务端错误统一映射为 -1009，与 Python SDK 行为一致
-        if (response.statusCode() == 429) {
-            throw new AuthException("-1009");
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            long retry = 0;
+            try { retry = response.headers().firstValueAsLong("Retry-After").orElse(0); }
+            catch (NumberFormatException ignored) { }
+            throw new AuthException("-1009",Math.max(0,retry));
         }
-        return SimpleJson.parse(response.body());
+        return response.body();
     }
 
     private String tokenPayload(String card) {
@@ -137,7 +190,15 @@ public class AuthClient {
     }
 
     private static String esc(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        StringBuilder out = new StringBuilder();
+        for (char c : s.toCharArray()) {
+            if (c < 32) out.append(String.format("\\u%04x",(int)c));
+            else {
+                if (c == '\\' || c == '"') out.append('\\');
+                out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     private static String str(Object o, String fallback) {
@@ -162,12 +223,27 @@ public class AuthClient {
                 i = skipWs(json, i + 1);
                 Object value;
                 if (json.charAt(i) == '"') {
-                    value = parseString(json, new int[] {i});
+                    p[0] = i;
+                    value = parseString(json, p);
                     i = p[0];
+                } else if (json.charAt(i) == '{' || json.charAt(i) == '[') {
+                    // Consume structured fields without interpreting nested keys as top-level results.
+                    int depth = 0;
+                    do {
+                        char c = json.charAt(i++);
+                        if (c == '"') {
+                            p[0] = i - 1;
+                            parseString(json, p);
+                            i = p[0];
+                        } else if (c == '{' || c == '[') depth++;
+                        else if (c == '}' || c == ']') depth--;
+                    } while (depth > 0);
+                    value = null;
                 } else {
                     int start = i;
                     while (i < json.length() && json.charAt(i) != ',' && json.charAt(i) != '}') i++;
                     value = json.substring(start, i).trim();
+                    if ("null".equals(value)) value = null;
                 }
                 dict.put(key, value);
                 i = skipWs(json, i);
@@ -192,7 +268,15 @@ public class AuthClient {
                 if (s.charAt(i) == '\\') {
                     i++;
                     char c = s.charAt(i);
-                    sb.append(c == 'n' ? '\n' : c);
+                    switch (c) {
+                        case 'n': sb.append('\n'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'u': sb.append((char)Integer.parseInt(s.substring(i+1,i+5),16)); i += 4; break;
+                        default: sb.append(c);
+                    }
                 } else {
                     sb.append(s.charAt(i));
                 }

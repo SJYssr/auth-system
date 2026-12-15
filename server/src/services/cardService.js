@@ -187,7 +187,7 @@ async function update(id, data, operator) {
   if (data.mac !== undefined && (typeof data.mac !== 'string' || data.mac.length > 128)) throw new Error('机器码格式不正确');
   if (data.expires_at && !Number.isFinite(new Date(data.expires_at).getTime())) throw new Error('到期时间格式不正确');
   const conn = await pool.getConnection();
-  let event = null;
+  let jobs = [];
   try {
     await conn.beginTransaction();
     const [[card]] = await conn.execute('SELECT * FROM cards WHERE id = ? FOR UPDATE', [id]);
@@ -223,14 +223,14 @@ async function update(id, data, operator) {
       else if (!['banned', 'suspended'].includes(status)) status = expired ? 'expired' : 'active';
       await conn.execute('UPDATE licenses SET expires_at = ?, status = ? WHERE id = ?', [licenseExpiry, status, license.id]);
     }
-    if (data.status !== undefined && data.status !== card.status) event = {
-      name: data.status === 'disabled' ? 'card.disabled' : 'card.enabled',
-      payload: { app_id: card.app_id, card_id: card.id, status: data.status }
-    };
+    if (data.status !== undefined && data.status !== card.status) {
+      jobs = await webhookService.enqueue(conn, data.status === 'disabled' ? 'card.disabled' : 'card.enabled',
+        { app_id:card.app_id, card_id:card.id, status:data.status });
+    }
     await conn.commit();
   } catch (err) { await conn.rollback().catch(() => {}); throw err; }
   finally { conn.release(); }
-  if (event) webhookService.emit(event.name, event.payload);
+  webhookService.dispatch(jobs);
 }
 
 /** 在线会话列表（分页）：会话及其实际授权均有效才视为在线，支持卡密/机器码关键词与应用过滤。
@@ -281,6 +281,7 @@ async function kickSession(id, operator = { is_superuser: false, id: null }) {
 async function remove(id, operator) {
   const conn = await pool.getConnection();
   let card;
+  let jobs;
   try {
     await conn.beginTransaction();
     [[card]] = await conn.execute('SELECT * FROM cards WHERE id = ? FOR UPDATE', [id]);
@@ -290,9 +291,10 @@ async function remove(id, operator) {
     if (card.issued_order_id || sale) throw new Error('已售卡请使用退款、换卡或停用，不能直接删除');
     await conn.execute('DELETE FROM licenses WHERE card_id = ?', [id]);
     await conn.execute('DELETE FROM cards WHERE id = ?', [id]);
+    jobs = await webhookService.enqueue(conn,'card.deleted',{ app_id:card.app_id,card_id:card.id });
     await conn.commit();
   } finally { await conn.rollback().catch(() => {}); conn.release(); }
-  if (card) webhookService.emit('card.deleted', { app_id: card.app_id, card_id: card.id });
+  webhookService.dispatch(jobs);
 }
 
 module.exports = { issueBatch, createCards, getList, getById, update, remove, generateCardCode, listSessions, kickSession };

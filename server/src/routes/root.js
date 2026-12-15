@@ -22,7 +22,7 @@ function validText(value, max) {
 
 function clientError(err) {
   if (/^-10(?:0[1-9]|1[0-2])$/.test(err.message)) return err.message;
-  console.error('客户端授权请求失败:', err.message);
+  console.error('客户端授权请求失败:', err.code || 'internal_error');
   return '-1009';
 }
 
@@ -62,8 +62,10 @@ router.post('/login', async (req, res) => {
     const ip = (req.ip || '').replace(/^::ffff:/, '');
     const { token, license } = await clientAuthService.cardLogin(Softid, Card, Mac, Version, ip);
     authenticated = true;
+    res.locals.authorized = true;
     res.json({ token, license });
   } catch (err) {
+    res.locals.upgrade = err.message === '-1008';
     res.json({ errcode: clientError(err) });
   } finally {
     recordLogin(authenticated);
@@ -126,6 +128,7 @@ router.post('/heartbeat', async (req, res) => {
     if (!validText(Card, 128) || !validText(Token, 128)) return res.json({ errcode: '-1001' });
     if (!validateSoftid(Softid)) return res.json({ errcode: '-1001' });
     await clientAuthService.heartbeat(Softid, Card, Token);
+    res.locals.authorized = true;
     res.json({ result: '1' });
   } catch (err) {
     res.json({ errcode: clientError(err) });

@@ -168,8 +168,18 @@ async function getById(id) {
   return rows[0] || null;
 }
 
+function validateRelease(data) {
+  const {isRelease} = require('../utils/semver');
+  if (data.force_update !== undefined && ![true,false,1,0,'1','0'].includes(data.force_update)) throw new Error('强制更新设置无效');
+  if ((data.version !== undefined && !isRelease(data.version)) ||
+      (data.min_supported_version != null && data.min_supported_version !== '' && !isRelease(data.min_supported_version))) {
+    throw new Error('版本号格式须为 x.y.z');
+  }
+}
+
 /** 创建应用（conn 可传入外部连接，与配额校验组成同一事务）。category_id 须先经 categoryService.ensureExists 校验 */
 async function create(data, ownerId = null, conn = pool) {
+  validateRelease(data);
   const softid = generateSoftid();
   const categoryId = data.category_id === null || data.category_id === undefined || data.category_id === ''
     ? null : parseInt(data.category_id, 10);
@@ -189,6 +199,7 @@ async function create(data, ownerId = null, conn = pool) {
 
 /** 更新应用（仅允许白名单字段） */
 async function update(id, data) {
+  validateRelease(data);
   const fields = [];
   const values = [];
   const allowedFields = ['app_name', 'description', 'version', 'version_name', 'developer',
@@ -201,7 +212,7 @@ async function update(id, data) {
   for (const key of allowedFields) {
     if (data[key] !== undefined) {
       fields.push(`${key} = ?`);
-      values.push(data[key]);
+      values.push(key === 'min_supported_version' && data[key] === '' ? null : data[key]);
     }
   }
   if (fields.length === 0) return;

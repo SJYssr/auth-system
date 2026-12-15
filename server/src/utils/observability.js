@@ -68,6 +68,11 @@ function requestLogger(req, res, next) {
 const metrics = {
   httpRequestsTotal: new Map(),       // route → count
   httpLatencyBuckets: new Map(),      // route → [latency_ms...]
+  clientResults: new Map(),
+  throttled: 0,
+  serverFailures: 0,
+  storeFailures: 0,
+  poolEnqueued: 0,
   loginFailures: 0,
   loginSuccesses: 0,
   cardActivations: 0,
@@ -121,11 +126,13 @@ function recordWebhookStatus(status) {
   else if (status === 'failed') metrics.webhookFailed++;
 }
 
-/** 计算 P95 延迟 */
-function p95(latencies) {
+function recordStorageFailure() { metrics.storeFailures++; }
+function recordPoolEnqueue() { metrics.poolEnqueued++; }
+
+function percentile(latencies, percentile) {
   if (latencies.length === 0) return 0;
   const sorted = [...latencies].sort((a, b) => a - b);
-  const idx = Math.ceil(sorted.length * 0.95) - 1;
+  const idx = Math.ceil(sorted.length * percentile) - 1;
   return sorted[Math.max(idx, 0)];
 }
 
@@ -149,8 +156,21 @@ function prometheusMetrics() {
   lines.push(`# HELP http_request_duration_p95_ms P95 latency in milliseconds`);
   lines.push(`# TYPE http_request_duration_p95_ms gauge`);
   for (const [key, buckets] of metrics.httpLatencyBuckets) {
-    lines.push(`http_request_duration_p95_ms{route=${JSON.stringify(key)}} ${p95(buckets)}`);
+    lines.push(`http_request_duration_p95_ms{route=${JSON.stringify(key)}} ${percentile(buckets, 0.95)}`);
   }
+
+  lines.push('# TYPE http_request_duration_p99_ms gauge');
+  for (const [key, buckets] of metrics.httpLatencyBuckets) {
+    lines.push('http_request_duration_p99_ms{route=' + JSON.stringify(key) + '} ' + percentile(buckets, 0.99));
+  }
+  for (const [key,value] of Object.entries({
+    http_throttled_total:metrics.throttled, http_server_errors_total:metrics.serverFailures,
+    rate_store_errors_total:metrics.storeFailures, db_pool_enqueued_total:metrics.poolEnqueued
+  })) {
+    lines.push('# TYPE ' + key + ' counter', key + ' ' + value);
+  }
+  lines.push('# TYPE client_requests_total counter');
+  for (const [labels, count] of metrics.clientResults) lines.push('client_requests_total{' + labels + '} ' + count);
 
   lines.push(`# HELP login_failures_total Rejected administrator and card login handler calls`);
   lines.push(`# TYPE login_failures_total counter`);
@@ -186,7 +206,17 @@ function metricsMiddleware(req, res, next) {
   const start = Date.now();
   res.on('finish', () => {
     const latency = Date.now() - start;
-    recordHttpRequest(req.method, metricRoute(req, res.statusCode), latency);
+    const path = req.path.toLowerCase().replace(/\/+$/, '');
+    const client = req.method === 'POST' && ['/login','/heartbeat'].includes(path);
+    if (res.statusCode === 429) metrics.throttled++;
+    if (res.statusCode >= 500) metrics.serverFailures++;
+    if (client) {
+      const outcome = res.statusCode === 429 ? 'throttled' : res.statusCode >= 500 ? 'error'
+        : res.locals.authorized ? 'success' : res.locals.upgrade ? 'upgrade' : 'rejected';
+      const key = 'operation="' + path.slice(1) + '",outcome="' + outcome + '"';
+      metrics.clientResults.set(key,(metrics.clientResults.get(key) || 0)+1);
+    }
+    recordHttpRequest(req.method, client ? path : metricRoute(req, res.statusCode), latency);
   });
   next();
 }
@@ -200,5 +230,7 @@ module.exports = {
   recordLogin,
   recordCardActivation,
   recordWebhookStatus,
+  recordStorageFailure,
+  recordPoolEnqueue,
   generateRequestId
 };

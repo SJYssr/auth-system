@@ -40,4 +40,9 @@ function gt(a, b) { return compare(a, b) > 0; }
 function gte(a, b) { return compare(a, b) >= 0; }
 function eq(a, b) { return compare(a, b) === 0; }
 
-module.exports = { parse, compare, lt, lte, gt, gte, eq, SEMVER_RE };
+// Force-update policies accept only stable three-component releases. Keep the
+// permissive comparator for older consumers which do not enforce this policy.
+const isRelease = version => typeof version === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(version);
+const meetsMinimum = (version,minimum) => isRelease(version) && isRelease(minimum) && gte(version,minimum);
+
+module.exports = { isRelease, meetsMinimum, parse, compare, lt, lte, gt, gte, eq, SEMVER_RE };

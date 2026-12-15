@@ -1,0 +1,12 @@
+using System;
+using AuthSystem;
+string Env(string name) => Environment.GetEnvironmentVariable(name);
+using var client = new AuthClient(Env("BASE"), Env("APP"));
+var card = Env("CARD");
+if (await client.AnnouncementAsync() != Env("NOTICE")) throw new Exception("announcement");
+if (await client.LatestVersionAsync() != "1.0.0") throw new Exception("version");
+if (!(await client.Login(card, "sdk-csharp", "")).Ok) throw new Exception("login");
+await client.HeartbeatWithRetryAsync(card);
+if (string.IsNullOrEmpty(await client.ExpiryAsync(card))) throw new Exception("expiry");
+await client.LogoutAsync(card);
+if (client.Token != null) throw new Exception("logout");

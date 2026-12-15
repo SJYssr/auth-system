@@ -75,3 +75,10 @@ if (!valid) throw new Error('需要联网重新验证授权');
 ```
 
 该模块无第三方依赖，验证签名、应用、设备、签发及到期时间。公钥为 Base64 DER SPKI；私钥只保存在服务端。离线状态无法立即接收封禁，客户端系统时钟回拨防护仍需接入方制定可信时间策略。Python/C#/Java/Go SDK 当前尚未集成此离线模块。
+
+## 接口契约与故障恢复
+
+- 公告直接返回 UTF-8 文本。生成的 Node.js 与 Python 客户端返回字符串，Go 保留字典签名，使用 `result["announcement"]`。其余客户端接口使用 JSON。修改 OpenAPI 后运行 `node server/scripts/generate-sdk.js` 更新三个生成文件。
+- 启用强制更新的应用要求登录传递稳定版 `x.y.z`。最低版本留空时使用应用当前版本。未启用时可以省略版本。先更新客户端，再启用强制更新。
+- `-1002` 等明确的会话拒绝要求重新登录，`-1005` 表示到期。网络错误、无效服务响应、429 和 503 应退避，保留同一会话重试心跳，遵循 `Retry-After`。生成客户端调用单次请求，原始 HTTP 错误在 Node 的 `status/retryAfter`、Go 的 `*HTTPError`、Python 的 `HTTPError.response` 中。Java 的 `heartbeatWithRetry` 和 C# 的 `HeartbeatWithRetryAsync` 最多重试 3 次，长限流返回调用方。登录会轮换令牌，避免盲目并发重试。
+- Python 标准库版 `start_heartbeat` 支持 `on_network_error(error, seconds)`、`on_recovered()`、`on_unavailable(error)` 和 `on_expired(error)`。默认首次暂时异常后至多等待 120 秒、最多重试 5 次，任一条件先到即停止。调用方在不可用或失效时应暂停受保护功能，核验成功后再恢复。可设 `grace_seconds=0` 要求首次异常即暂停。宽限由客户端实施，不会延长服务器的授权时间。停止或替换心跳后，旧响应不会触发新会话的失效回调。

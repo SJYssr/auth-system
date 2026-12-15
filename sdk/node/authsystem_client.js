@@ -17,6 +17,7 @@ class AuthSystemClient {
   }
 
   async _post(path, body) {
+    if (path === "/login" && !body.Version) delete body.Version;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeout);
     try {
@@ -25,7 +26,16 @@ class AuthSystemClient {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
         signal: ctrl.signal,
+        redirect: "error",
       });
+      if (!resp.ok) {
+        const error = new Error("HTTP " + resp.status);
+        error.status = resp.status;
+        error.retryAfter = resp.headers.get("Retry-After");
+        await resp.body?.cancel();
+        throw error;
+      }
+      if (path === "/announcement") return await resp.text();
       return await resp.json();
     } finally {
       clearTimeout(timer);
@@ -35,7 +45,7 @@ class AuthSystemClient {
   /**
    * 获取公告
    * @param {Softid} Softid - 
-   * @returns {Promise<object>} 响应 JSON
+   * @returns {Promise<string>} 公告原文
    */
   async Announcement(Softid) {
     return this._post("/announcement", { "Softid": Softid });

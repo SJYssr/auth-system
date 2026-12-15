@@ -1,0 +1,44 @@
+groups:
+  - name: auth-system
+    rules:
+      - alert: AuthServiceUnavailable
+        expr: up{job="auth-system"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "授权服务指标连续 1 分钟不可达"
+      - alert: AuthDatabasePressure
+        expr: increase(rate_store_errors_total{job="auth-system"}[5m]) > 0 or rate(db_pool_enqueued_total{job="auth-system"}[5m]) > 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "检查数据库连通性、连接池排队和慢查询"
+      - alert: AuthHighLatency
+        expr: http_request_duration_p99_ms{job="auth-system",route=~"POST /(login|heartbeat)"} > 1000 and on (instance, job, route) increase(http_requests_total{job="auth-system"}[5m]) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "登录或心跳 P99 超过 1 秒"
+      - alert: AuthThrottling
+        expr: sum by (instance,operation) (rate(client_requests_total{job="auth-system",outcome="throttled"}[5m])) / sum by (instance,operation) (rate(client_requests_total{job="auth-system"}[5m])) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "登录或心跳请求限流比例超过 1%"
+      - alert: AuthRequestFailures
+        expr: sum by (instance,operation) (rate(client_requests_total{job="auth-system",outcome=~"rejected|error"}[5m])) / sum by (instance,operation) (rate(client_requests_total{job="auth-system"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "登录或心跳失败比例超过 5%，区分授权拒绝与系统异常"
+      - alert: AuthDeliveryFailures
+        expr: increase(webhook_failed_total{job="auth-system"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook 重试耗尽，请核对回调地址和待补投记录"

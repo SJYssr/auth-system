@@ -1,28 +1,17 @@
 /**
  * express-rate-limit 的 MySQL 共享存储适配器。
  * 多实例部署时各进程共享同一套计数；单实例下同样适用（计数不再随重启清零）。
- * 存储层故障时 fail-open（放行并记日志），避免数据库抖动放大成全站 5xx。
+ * 无法计数时明确返回 503，客户端应退避重试。
  */
 const pool = require('../config/db');
 
-/** fail-open 计数：连续失败达到阈值时升级为一条明确的安全告警，
- *  避免“DB 抖动 → 限流失效 → 被爆破”全程静默。 */
-const failState = { consecutive: 0, lastAlertAt: 0, total: 0 };
-const ALERT_THRESHOLD = 3;
-const ALERT_INTERVAL_MS = 5 * 60 * 1000;
-
+const metrics = require('./observability');
+let lastAlert = 0;
 function noteStorageFailure(err) {
-  failState.consecutive += 1;
-  failState.total += 1;
-  const now = Date.now();
-  if (failState.consecutive >= ALERT_THRESHOLD && now - failState.lastAlertAt > ALERT_INTERVAL_MS) {
-    failState.lastAlertAt = now;
-    console.error(
-      `[SECURITY ALERT] 限流共享存储连续 ${failState.consecutive} 次不可用，按 IP 的限流当前处于 fail-open（放行）状态，` +
-      `累计失败 ${failState.total} 次：${err.message}`
-    );
-  } else {
-    console.error(`[ratelimit] 共享存储读写失败（fail-open 放行）: ${err.message}`);
+  metrics.recordStorageFailure();
+  if (Date.now()-lastAlert>60000) {
+    lastAlert = Date.now();
+    console.error('[ratelimit] 共享限流存储不可用',err.code || 'storage_error');
   }
 }
 
@@ -53,7 +42,6 @@ class MySQLStore {
         'SELECT rl_count, rl_reset_at FROM rate_limits WHERE rl_key = ?',
         [namespaced]
       );
-      failState.consecutive = 0;
       const row = rows[0] || {};
       // express-rate-limit v7+ 的 store 接口字段是 totalHits（v6 为 currentCount，v8 起严格校验）
       return {
@@ -62,7 +50,7 @@ class MySQLStore {
       };
     } catch (err) {
       noteStorageFailure(err);
-      return { totalHits: 1, resetTime: undefined };
+      throw Object.assign(new Error('限流存储不可用'), {status:503,code:'RATE_STORE_UNAVAILABLE'});
     }
   }
 
@@ -72,13 +60,13 @@ class MySQLStore {
         'UPDATE rate_limits SET rl_count = GREATEST(rl_count - 1, 0) WHERE rl_key = ?',
         [`${this.prefix}:${key}`]
       );
-    } catch { /* fail-open */ }
+    } catch (err) { noteStorageFailure(err); }
   }
 
   async resetKey(key) {
     try {
       await pool.execute('DELETE FROM rate_limits WHERE rl_key = ?', [`${this.prefix}:${key}`]);
-    } catch { /* fail-open */ }
+    } catch (err) { noteStorageFailure(err); }
   }
 
   /** 清理已过期的计数行（由入口的定时任务周期调用） */

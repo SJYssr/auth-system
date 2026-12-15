@@ -4,10 +4,10 @@
 const pool = require('../config/db');
 
 // 与前端一致的版本号格式约束（服务端兜底，避免脏数据进入 /version 接口）
-const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const { isRelease } = require('../utils/semver');
 
 function validateVersion(version) {
-  if (version !== undefined && !VERSION_RE.test(String(version))) {
+  if (version !== undefined && !isRelease(version)) {
     throw new Error('版本号格式须为 x.y.z');
   }
 }
