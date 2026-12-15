@@ -112,6 +112,9 @@
           <el-icon><Check /></el-icon>
           批量解禁
         </el-button>
+        <el-button v-if="appStore.can('card:export') && appStore.initializeInfo?.login_status?.user?.mfa_enabled" @click="toggleReveal">
+          {{ reveal ? '隐藏完整卡号' : '查看完整卡号' }}
+        </el-button>
         <el-button v-if="appStore.can('card:export')" @click="handleExport">
           <el-icon><Download /></el-icon>
           导出卡密
@@ -353,13 +356,20 @@ const store = useBusinessStore()
 const appId = ref(route.query.app_id ? (parseInt(route.query.app_id) || '') : '')
 const appName = ref('')
 const appOptions = ref([])
+const reveal = ref(false)
+async function toggleReveal() {
+  reveal.value = !reveal.value
+  tableRows.value = []
+  await fetchData()
+  if (!tableRows.value.length) reveal.value = false
+}
 
 const {
   rows: tableRows, loading: tableLoading, filters: searchForm, pagination,
   fetchData, handleSearch: doSearch, handleCurrentChange, handleSizeChange
 } = useListPage({
   // 页面必须先选应用（生成卡密依赖 app_id），未选时返回空集
-  fetcher: (params) => params.app_id ? store.fetchCards(params) : { data: [], pagination: { total_records: 0 } },
+  fetcher: (params) => params.app_id ? store.fetchCards({ ...params, reveal: reveal.value ? '1' : undefined }) : { data: [], pagination: { total_records: 0 } },
   filters: {
     app_id: appId.value || '',
     status: '',
@@ -708,12 +718,24 @@ const sanitizeCsvCell = (v) => {
   return '"' + s.replace(/"/g, '""') + '"'
 }
 
-const handleExport = () => {
+const handleExport = async () => {
   if (selectedRows.value.length === 0) {
     ElMessage.warning('请先勾选要导出的卡密')
     return
   }
-  const rows = selectedRows.value
+  const selected = new Set(selectedRows.value.map(row => row.id))
+  let rows
+  try {
+    const full = await store.fetchCards({ page: pagination.value.page, per_page: pagination.value.per_page,
+      ...searchForm, reveal: '1' })
+    rows = full.data.filter(row => selected.has(row.id))
+    if (rows.length !== selected.size || rows.some(r => !r.card || r.card.startsWith('****'))) {
+      throw new Error('列表已变化或卡号不可用，请刷新后重新选择')
+    }
+  } catch (err) {
+    ElMessage.error(err.message || '导出失败')
+    return
+  }
   const header = ['卡密ID', '卡密号码', '所属软件', '类型', '积分', '备注', '激活状态', '状态', '过期时间', '创建时间']
   const csv = [header.join(',')]
   rows.forEach(r => {
@@ -731,6 +753,7 @@ const handleExport = () => {
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   link.download = '卡密导出_' + stamp + '.csv'
   link.click()
+  URL.revokeObjectURL(link.href)
   ElMessage.success('导出成功')
 }
 

@@ -5,23 +5,17 @@ const pool = require('../config/db');
 const { escapeLike } = require('../utils/response');
 
 // 敏感字段列表，记录日志时剔除
-const SENSITIVE_FIELDS = ['password', 'token', 'secret', 'admin_password', 'old_password', 'new_password'];
+const SECRET = /password|token|secret|credential|captcha|authorization|cookie|otp|challenge|recovery|buyer_key|card(_content)?$|api_key/i;
 
-/** 清洗请求数据中的敏感字段 */
 function sanitizeRequestData(data) {
   if (!data) return data;
-  let obj;
   try {
-    obj = typeof data === 'string' ? JSON.parse(data) : { ...data };
+    const value = typeof data === 'string' ? JSON.parse(data) : data;
+    return JSON.stringify(value, (name, field) => SECRET.test(name) ? '***' : field);
   } catch {
-    return data;
+    // Unstructured text cannot be reliably redacted.
+    return '[omitted]';
   }
-  for (const key of Object.keys(obj)) {
-    if (SENSITIVE_FIELDS.some(f => key.toLowerCase().includes(f))) {
-      obj[key] = '***';
-    }
-  }
-  return JSON.stringify(obj);
 }
 
 /** 记录日志（非致命：写日志失败只记控制台，不连累已成功的业务操作） */

@@ -29,7 +29,10 @@ const licenseService = require('../services/licenseService');
 const { success, error, paginated, parsePagination } = require('../utils/response');
 
 // 所有路由都需要认证
-router.use(authMiddleware);
+const security = require('../middleware/adminSecurity');
+router.use(security.guard,authMiddleware);
+router.post('/step-up',security.elevate);
+router.use(security.protect);
 
 /** 敏感操作要求超级管理员（authMiddleware 已挂载 req.isSuperuser） */
 function requireSuperuser(req, res, next) {
@@ -67,7 +70,8 @@ function isBusinessError(err) {
 
 // Listing cards and retrieving reusable card codes are separate privileges.
 function cardForReader(req, card) {
-  if (req.isSuperuser || req.permissions.has('card:export')) return card;
+  const reveal = !req.currentUser.mfa_enabled || (req.query.reveal==='1' && !req.currentUser.needs_step_up);
+  if (reveal && (req.isSuperuser || req.permissions.has('card:export'))) return card;
   return { ...card, card: card.card_suffix ? `****${card.card_suffix}` : null };
 }
 
@@ -233,11 +237,8 @@ router.post('/admins/:id/renew', requireSuperuser, async (req, res) => {
 /** ===== 管理员登出 ===== */
 router.post('/logout', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-    if (token) {
-      await authService.logout(token);
-    }
+    await authService.logout(req.authToken);
+    security.clear(res);
     res.json(success(null, '已登出'));
   } catch (err) {
     console.error('登出:', err.message);
@@ -250,7 +251,9 @@ router.get('/dashboard', requirePermission('dashboard:view'), async (req, res) =
   try {
     // 非超管只统计自己归属的数据，超管看全平台
     const stats = await dashboardService.getStats(req.currentUser.id, req.isSuperuser);
-    if (!req.isSuperuser) {
+    if (req.isSuperuser) {
+      stats.recent_cards = stats.recent_cards.map(card => cardForReader(req, card));
+    } else {
       stats.recent_cards = req.permissions.has('card:view')
         ? stats.recent_cards.map(card => cardForReader(req, card)) : [];
       if (!req.permissions.has('log:view')) stats.recent_logs = [];

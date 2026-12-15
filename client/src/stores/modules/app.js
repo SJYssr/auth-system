@@ -25,9 +25,7 @@ export const useAppStore = defineStore('app', () => {
     async () => {
       const response = await publicInitService.initialize()
       initializeInfo.value = response.data
-      if (!response.data.login_status.is_logged_in) {
-        localStorage.removeItem('token')
-      }
+      localStorage.removeItem('token') // 清理旧版本留下的凭据
       return response
     })
 
@@ -41,9 +39,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   const logout = async () => {
-    try {
-      await sharedRequest.post('/admin/logout')
-    } catch { /* best-effort */ }
+    await sharedRequest.post('/admin/logout')
     initializeInfo.value = {}
     localStorage.removeItem('token')
   }

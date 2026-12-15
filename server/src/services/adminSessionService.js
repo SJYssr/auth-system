@@ -64,7 +64,8 @@ async function validateSession(token) {
   if (!token) return null;
   const tokenHash = hashToken(token);
   const [rows] = await pool.execute(
-    `SELECT s.id AS session_id, s.admin_id, s.idle_expires_at, s.absolute_expires_at,
+    `SELECT s.id AS session_id, s.admin_id, s.idle_expires_at, s.absolute_expires_at, s.mfa_at, s.step_up_until > NOW() AS elevated,
+       EXISTS(SELECT 1 FROM admin_factors f WHERE f.admin_id=s.admin_id) AS enrolled,
        a.id, a.username, a.email, a.is_superuser, a.status, a.expires_at,
        a.max_apps, a.max_card_activations
      FROM admin_sessions s
@@ -75,6 +76,7 @@ async function validateSession(token) {
   if (rows.length === 0) return null;
 
   const row = rows[0];
+  if (!row.mfa_at && (row.enrolled || require('./mfaService').required())) return null;
   const now = new Date();
 
   // 绝对过期：不可续期，直接失效
@@ -106,6 +108,8 @@ async function validateSession(token) {
 
   return {
     id: row.id,
+    mfa_enabled: !!row.mfa_at,
+    needs_step_up: !!row.mfa_at && !row.elevated,
     username: row.username,
     email: row.email,
     is_superuser: row.is_superuser,
@@ -163,6 +167,7 @@ async function listSessions(adminId) {
  * 清理已过期/已撤销的会话（定期调用）
  */
 async function cleanupSessions() {
+  await pool.execute('DELETE FROM mfa_challenges WHERE expires_at < NOW()');
   await pool.execute(
     "DELETE FROM admin_sessions WHERE revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL 30 DAY"
   );

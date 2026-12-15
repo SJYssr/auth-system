@@ -21,6 +21,7 @@ async function getInitData(token) {
       isLoggedIn = true;
       user = {
         id: admin.id,
+        mfa_enabled: admin.mfa_enabled,
         username: admin.username,
         email: admin.email,
         is_superuser: admin.is_superuser,

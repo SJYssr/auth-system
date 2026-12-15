@@ -9,6 +9,7 @@ const http = require('http');
 
 const envLocal = path.join(__dirname, '.env');
 const envFallback = path.join(__dirname, '../server/.env');
+require('./require-local-database');
 require('dotenv').config({ path: fs.existsSync(envLocal) ? envLocal : envFallback });
 
 const mysql = require('mysql2/promise');
@@ -54,8 +55,8 @@ async function seedAdmin(username, token, isSuper) {
   }
   // a854792 起 auth 中间件只认 admin_sessions 表，静态 token 需同步建会话行
   await db.execute(
-    'INSERT INTO admin_sessions (admin_id, token_hash, device_name, ip, user_agent, idle_expires_at, absolute_expires_at) ' +
-    "VALUES (?, ?, 'seed', '127.0.0.1', 'test-card-flow', NOW() + INTERVAL 24 HOUR, NOW() + INTERVAL 7 DAY)",
+    'INSERT INTO admin_sessions (admin_id, token_hash, device_name, ip, user_agent, idle_expires_at, absolute_expires_at, mfa_at, step_up_until) ' +
+    "VALUES (?, ?, 'seed', '127.0.0.1', 'test-card-flow', NOW() + INTERVAL 24 HOUR, NOW() + INTERVAL 7 DAY, NOW(), NOW() + INTERVAL 5 MINUTE)",
     [r.insertId, sha256(token)]
   );
 }
@@ -163,7 +164,7 @@ async function cleanup() {
     record('过期测试卡激活', !!expToken, JSON.stringify(r.data).slice(0, 60));
 
     // ===== 在线会话列表 =====
-    r = await j('GET', `/api/admin/sessions?keyword=${expCard}`, null, superAuth);
+    r = await j('GET', `/api/admin/sessions?reveal=1&keyword=${expCard}`, null, superAuth);
     const sessRow = (r.data?.data || []).find(s => s.card === expCard);
     record('会话列表包含刚激活的卡', !!sessRow, JSON.stringify(r.data).slice(0, 80));
 
@@ -180,7 +181,7 @@ async function cleanup() {
     record('过期卡重登→-1005', r.data?.errcode === '-1005', `errcode=${r.data?.errcode}`);
 
     // ===== 踢下线（kill switch）：借 c1 的活跃会话验证 =====
-    r = await j('GET', `/api/admin/sessions?keyword=${c1}`, null, superAuth);
+    r = await j('GET', `/api/admin/sessions?reveal=1&keyword=${c1}`, null, superAuth);
     const c1Sess = (r.data?.data || []).find(s => s.card === c1);
     record('会话列表包含c1活跃会话', !!c1Sess);
     r = await j('DELETE', `/api/admin/sessions/${c1Sess?.id}`, null, superAuth);
@@ -268,9 +269,9 @@ async function cleanup() {
     record('普通管理员第2张卡激活', !!r.data?.token);
 
     // ===== 会话 owner 隔离：普管只见自己名下会话 =====
-    r = await j('GET', `/api/admin/sessions?keyword=${normCards[0]}`, null, normalAuth);
+    r = await j('GET', `/api/admin/sessions?reveal=1&keyword=${normCards[0]}`, null, normalAuth);
     record('普通管理员看到自己卡密的会话', (r.data?.data || []).some(s => s.card === normCards[0]));
-    r = await j('GET', `/api/admin/sessions?keyword=${expCard}`, null, normalAuth);
+    r = await j('GET', `/api/admin/sessions?reveal=1&keyword=${expCard}`, null, normalAuth);
     record('普通管理员看不到超管卡密的会话', !(r.data?.data || []).some(s => s.card === expCard));
     r = await j('POST', '/login', { Softid: normalSoftid, Card: normCards[2], Mac: MAC_A });
     record('第3张卡激活被拒-1012', r.data?.errcode === '-1012', `errcode=${r.data?.errcode}`);

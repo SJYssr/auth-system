@@ -21,7 +21,7 @@ function hashToken(token) {
  * @param {string} [userAgent] - 浏览器UA
  * @returns {Promise<{token: string, admin: object}>}
  */
-async function login(username, password, ip, userAgent) {
+async function login(username, password, ip, userAgent, enroll = false) {
   const [rows] = await pool.execute(
     'SELECT * FROM admins WHERE username = ? AND status = ?',
     [username, 'enabled']
@@ -51,11 +51,17 @@ async function login(username, password, ip, userAgent) {
     await conn.beginTransaction();
     const [current] = await conn.execute(
       "SELECT id FROM admins WHERE id = ? AND BINARY password = ? AND status = 'enabled' " +
-      'AND (is_superuser = 1 OR expires_at IS NULL OR expires_at > NOW()) FOR SHARE',
+      'AND (is_superuser = 1 OR expires_at IS NULL OR expires_at > NOW()) FOR UPDATE',
       [admin.id, admin.password]
     );
     if (!current.length) throw new Error('用户名或密码错误');
+    const challenge = await require('./mfaService').begin(conn, admin, ip, userAgent, enroll);
+    if (challenge) {
+      await conn.commit();
+      return challenge;
+    }
     session = await adminSessionService.createSession(admin.id, ip, userAgent, conn);
+    await require('./securityJournal').append({actor:admin.id,ip,action:'login',phase:'success'},conn);
     await conn.commit();
   } catch (err) {
     await conn.rollback();

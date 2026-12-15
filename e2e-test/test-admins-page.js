@@ -1,10 +1,10 @@
 // 管理员管理页面 e2e（超管）：列表/新增/禁用/启用/删除 + 普通管理员不可见入口
-// 登录方式：admin-seed.js 预置的确定性 token 注入 localStorage（需先执行 create + create-normal）
+// 登录方式：admin-seed.js 预置的确定性 token 注入 HttpOnly Cookie（需先执行 create + create-normal）
 const { chromium } = require('playwright');
 
 const BASE = process.env.E2E_BASE || 'http://localhost:3100';
-const TOKEN_SUPER = 'e2e-ui-token-super-admin';   // 与 admin-seed.js 保持一致
-const TOKEN_NORMAL = 'e2e-ui-token-normal-admin';
+const TOKEN_SUPER = '9cadd322d68adeada99bfa4abcc7ddff94dbf3a643bc01513b0e6246952c8642';   // 与 admin-seed.js 保持一致
+const TOKEN_NORMAL = '63ba48ca8fe6806b2aaf2fcb386769e8d40918733d74c5971c48f54a7982e656';
 const results = [];
 function record(name, ok, detail = '') {
   results.push({ name, ok, detail });
@@ -22,7 +22,7 @@ const NEW_ADMIN = 'e2e_tmp_admin';
 
   // 登录态注入（hash 路由跳转不重载文档，补 reload 确保以注入 token 启动）
   const loginAs = async (rawToken, path = '/admin/dashboard') => {
-    await page.addInitScript((t) => localStorage.setItem('token', t), rawToken);
+    await page.context().addCookies([{ name:'auth_admin', value:rawToken, domain:new URL(BASE).hostname, path:'/api', httpOnly:true, sameSite:'Strict' }]);
     await page.goto(`${BASE}/#${path}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(1200);
@@ -104,7 +104,7 @@ const NEW_ADMIN = 'e2e_tmp_admin';
     // 后端 403
     const apiResp = await page.evaluate(async () => {
       const r = await fetch('/api/admin/admins', {
-        headers: { Authorization: 'Bearer ' + localStorage.getItem('token') }
+        headers: { 'X-Session-Mode': 'cookie' }
       });
       return { status: r.status };
     });

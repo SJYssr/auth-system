@@ -17,7 +17,8 @@ function generateRequestId() {
  * request_id 中间件：分配唯一 ID 并挂到 req 对象
  */
 function requestIdMiddleware(req, res, next) {
-  req.requestId = req.headers['x-request-id'] || generateRequestId();
+  const supplied = req.headers['x-request-id'];
+  req.requestId = typeof supplied === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(supplied) ? supplied : generateRequestId();
   res.setHeader('X-Request-Id', req.requestId);
   next();
 }
@@ -28,7 +29,7 @@ function requestIdMiddleware(req, res, next) {
 function safeRequestPath(req) {
   const url = new URL(req.originalUrl || req.url, 'http://localhost');
   for (const key of [...url.searchParams.keys()]) {
-    if (['token', 'password', 'secret', 'key', 'card', 'card_content', 'keyword'].includes(key.toLowerCase())) {
+    if (['token', 'password', 'secret', 'key', 'card', 'card_content', 'keyword', 'challenge', 'code', 'buyer_key', 'recovery_code', 'captcha_code', 'authorization'].includes(key.toLowerCase())) {
       url.searchParams.set(key, '***');
     }
   }

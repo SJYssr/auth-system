@@ -38,6 +38,10 @@ services:
       DB_NAME: ${DB_NAME:-auth-system}
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
+      ADMIN_NETWORKS: ${ADMIN_NETWORKS:-}
+      ADMIN_WEB_ORIGIN: ${ADMIN_WEB_ORIGIN:-}
+      SECURITY_ALERT_EMAIL: ${SECURITY_ALERT_EMAIL:-}
+      AUDIT_KEY: ${AUDIT_KEY:-}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       APP_REVISION: ${APP_REVISION:-unknown}
       # 初始管理员（首启动 admins 为空时创建）

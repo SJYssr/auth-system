@@ -55,13 +55,13 @@ async function generate() {
  * @returns {Promise<boolean>}
  */
 async function verify(key, code) {
-  if (!key || !code) return false;
+  if (typeof key !== 'string' || typeof code !== 'string' || !key || !code || key.length > 64 || code.length > 64) return false;
   const [rows] = await pool.execute(
     'SELECT captcha_code FROM captchas WHERE captcha_key = ? AND expires_at > NOW()',
     [String(key)]
   );
-  await pool.execute('DELETE FROM captchas WHERE captcha_key = ?', [String(key)]);
-  if (rows.length === 0) return false;
+  const [deleted] = await pool.execute('DELETE FROM captchas WHERE captcha_key = ?', [String(key)]);
+  if (rows.length === 0 || deleted.affectedRows !== 1) return false;
   return safeEqualHex(rows[0].captcha_code, hashCode(code));
 }
 

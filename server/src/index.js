@@ -28,6 +28,9 @@ if (trustProxyEnv === undefined) {
   app.set('trust proxy', false);
   console.warn('[security] TRUST_PROXY 未设置，默认不信任 X-Forwarded-For；若部署在反向代理之后请设置 TRUST_PROXY=1');
 } else if (trustProxyEnv === 'true' || trustProxyEnv === 'false') {
+  if (trustProxyEnv === 'true' && process.env.NODE_ENV === 'production') {
+    throw new Error('生产环境 TRUST_PROXY 需设为可信反代网段、跳数或 false');
+  }
   app.set('trust proxy', trustProxyEnv === 'true');
 } else if (!isNaN(Number(trustProxyEnv)) && trustProxyEnv.trim() !== '') {
   app.set('trust proxy', Number(trustProxyEnv));
@@ -194,6 +197,11 @@ function buildAllowedOrigins(publicIp) {
     store: new MySQLStore('pub-login'),
     message: { success: false, message: '登录尝试过于频繁，请1分钟后再试' },
     keyGenerator: (req) => ipKeyGenerator(req.ip)
+  }));
+
+  app.use(['/api/public/mfa', '/api/admin/step-up'], rateLimit({
+    windowMs: 60 * 1000, max: 8, store: new MySQLStore('factor'),
+    message: { success:false, message:'验证过于频繁，请稍后再试' }
   }));
 
   // 验证码接口限流
@@ -389,6 +397,7 @@ function buildAllowedOrigins(publicIp) {
     server.close(async () => {
       clearTimeout(forceTimer);
       try { await cacheStore.closeRedis(); } catch { /* Redis 已关闭 */ }
+      await require('./services/securityJournal').drain();
       try { await pool.end(); } catch { /* 连接池已关闭 */ }
       process.exit(0);
     });

@@ -215,7 +215,7 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
         const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
         const errors = [];
         page.on('pageerror', error => errors.push(error.message));
-        await page.addInitScript(token => localStorage.setItem('token', token), tokens[0]);
+        await page.context().addCookies([{ name:'auth_admin', value:tokens[0], domain:new URL(base).hostname, path:'/api', httpOnly:true, sameSite:'Strict' }]);
         await page.goto(`${base}/#/admin/cards?app_id=${appIds[0]}`);
         const row = page.locator('.el-table__body tr').filter({ hasText: loginBody.Card });
         try {
@@ -380,7 +380,7 @@ const check = (name, fn) => { fn(); checks++; console.log(`PASS | ${name}`); };
       const browser = await chromium.launch();
       try {
         const page = await browser.newPage();
-        await page.addInitScript(token => localStorage.setItem('token', token), tokens[0]);
+        await page.context().addCookies([{ name:'auth_admin', value:tokens[0], domain:new URL(base).hostname, path:'/api', httpOnly:true, sameSite:'Strict' }]);
         await page.goto(`${base}/#/admin/apps`);
         await page.locator('.el-table__body tr').filter({ hasText: `commercial_${suffix}_0` }).first().waitFor();
         const writes = page.getByRole('button', { name: /新增应用|删除|编辑/ });

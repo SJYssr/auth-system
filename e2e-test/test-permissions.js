@@ -2,11 +2,11 @@
 // - 侧栏只显示 仪表盘 + 应用管理（应用/卡密/版本）+ API管理（API列表/错误码对照表）
 // - 直接访问超管页面（datas/admin-logs）被路由守卫拦回仪表盘
 // - API列表/错误码页无「新增/编辑/删除」按钮（只读），后端写接口对非超管返回403
-// 登录方式：admin-seed.js 预置的普管 token 注入 localStorage（需先执行 create-normal）
+// 登录方式：admin-seed.js 预置的普管 token 注入 HttpOnly Cookie（需先执行 create-normal）
 const { chromium } = require('playwright');
 
 const BASE = process.env.E2E_BASE || 'http://localhost:3100';
-const TOKEN_NORMAL = 'e2e-ui-token-normal-admin'; // 与 admin-seed.js 保持一致
+const TOKEN_NORMAL = '63ba48ca8fe6806b2aaf2fcb386769e8d40918733d74c5971c48f54a7982e656'; // 与 admin-seed.js 保持一致
 const results = [];
 function record(name, ok, detail = '') {
   results.push({ name, ok, detail });
@@ -21,7 +21,7 @@ function record(name, ok, detail = '') {
 
   // 登录态注入（hash 路由跳转不重载文档，补 reload 确保以注入 token 启动）
   const loginAsNormal = async (path = '/admin/dashboard') => {
-    await page.addInitScript((t) => localStorage.setItem('token', t), TOKEN_NORMAL);
+    await page.context().addCookies([{ name:'auth_admin', value:TOKEN_NORMAL, domain:new URL(BASE).hostname, path:'/api', httpOnly:true, sameSite:'Strict' }]);
     await page.goto(`${BASE}/#${path}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(1200);
@@ -82,7 +82,7 @@ function record(name, ok, detail = '') {
     const apiResp = await page.evaluate(async () => {
       const r = await fetch('/api/admin/apis', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+        headers: { 'Content-Type': 'application/json', 'X-Session-Mode': 'cookie' },
         body: JSON.stringify({ api_name: 'hack', api_path: '/x' })
       });
       return { status: r.status, body: await r.json() };
@@ -92,7 +92,7 @@ function record(name, ok, detail = '') {
     const ecResp = await page.evaluate(async () => {
       const r = await fetch('/api/admin/error-codes', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + localStorage.getItem('token') },
+        headers: { 'Content-Type': 'application/json', 'X-Session-Mode': 'cookie' },
         body: JSON.stringify({ code: '-9999', message: 'hack' })
       });
       return { status: r.status, body: await r.json() };

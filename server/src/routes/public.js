@@ -15,12 +15,16 @@ const logService = require('../services/logService');
 const { success, error } = require('../utils/response');
 const { recordLogin } = require('../utils/observability');
 
+const security = require('../middleware/adminSecurity');
+const mfa = require('../services/mfaService');
+const journal = require('../services/securityJournal');
+router.use(['/login','/mfa'], security.guard);
+
 /** 获取初始化数据 */
 router.get('/init', async (req, res) => {
   try {
-    // 从请求头提取 token
-    const authHeader = req.headers.authorization;
-    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+    res.set('Cache-Control','no-store');
+    const token = security.tokenFrom(req);
     const data = await initService.getInitData(token);
     res.json(success(data));
   } catch (err) {
@@ -43,9 +47,10 @@ router.get('/captcha', async (req, res) => {
 /** 管理员登录 */
 router.post('/login', async (req, res) => {
   let authenticated = false;
+  let challenged = false;
   try {
     const { username, password, captcha_key, captcha_code } = req.body;
-    if (!username || !password) return res.json(error('请输入用户名和密码'));
+    if (typeof username !== 'string' || !username || username.length>100 || typeof password!=='string' || !password || password.length>256) return res.json(error('请输入用户名和密码'));
 
     // 验证码校验（一次性，校验后即销毁）
     if (!await captchaService.verify(captcha_key, captcha_code)) {
@@ -58,7 +63,11 @@ router.post('/login', async (req, res) => {
       return res.json(error('验证码错误'));
     }
 
-    const result = await authService.login(username, password, req.ip, req.headers['user-agent']);
+    const result = await authService.login(username, password, req.ip, req.get('user-agent')?.slice(0,500) || '', req.body.enroll === true);
+    if (result.mfa_required) {
+      challenged = true;
+      return await security.sendLogin(req,res,result);
+    }
     authenticated = true;
 
     // 记录登录日志
@@ -69,23 +78,52 @@ router.post('/login', async (req, res) => {
       response_status: 'success'
     });
 
-    res.json(success(result));
+    await security.sendLogin(req,res,result);
   } catch (err) {
     // 记录登录失败
     await logService.log({
       action: 'login', module: 'auth', target_type: 'admin',
-      description: err.message, ip_address: req.ip,
-      response_status: 'fail', error_message: err.message
+      description: '登录失败', ip_address: req.ip,
+      response_status: 'fail', error_message: '登录失败'
     });
     // authService 抛出的错误是用户可读的（用户名或密码错误 / 权限不足）
     const userMessages = ['用户名或密码错误', '权限不足'];
     const message = userMessages.includes(err.message) ? err.message : '登录失败';
     if (!userMessages.includes(err.message)) {
-      console.error('登录异常:', err.message);
+      console.error('登录异常:', err.code || 'login_failed');
     }
     res.json(error(message));
   } finally {
-    recordLogin(authenticated);
+    if (!challenged) recordLogin(authenticated);
+  }
+});
+
+router.post('/mfa', async (req,res) => {
+  let authenticated = false;
+  let nextChallenge = false;
+  try {
+    const ua = req.get('user-agent')?.slice(0,500) || '';
+    const result = await mfa.complete(req.body.challenge,req.body.code,req.ip,ua);
+    if (!result) {
+      journal.alert('factor_failed',null,req.ip);
+      await journal.append({ip:req.ip, action:'mfa', phase:'denied'});
+      return res.json(error('验证码无效或已过期，请重试或重新登录'));
+    }
+    if (result.mfa_required) {
+      nextChallenge = true;
+      journal.alert('factor_recovery',null,req.ip);
+    } else {
+      authenticated = true;
+      await logService.log({ user_id:result.admin.id, username:result.admin.username,
+        action:'login',module:'auth',target_type:'admin',description:'多因素登录',
+        ip_address:req.ip,user_agent:ua,response_status:'success' });
+    }
+    await security.sendLogin(req,res,result);
+  } catch (err) {
+    console.error('多因素登录异常',err.code || 'mfa_failed');
+    res.status(503).json(error('登录暂不可用，请重新登录'));
+  } finally {
+    if (!nextChallenge) recordLogin(authenticated);
   }
 });
 

@@ -181,3 +181,11 @@ bash server/scripts/offsite-backup.sh restore /secure/restore.sql.gz
 ```
 
 每次本地备份成功后让备份机执行 upload，校验写入数据与本地文件完全一致。接入进程退出码告警，定期执行 check 及异机 restore。恢复命令只生成新文件。先导入隔离实例，使用匹配密钥验证订单、库存、登录和心跳，再考虑切换。记录最后成功业务时间和实际恢复用时，与约定的 RPO / RTO 对比。参考 [restic 备份说明](https://restic.readthedocs.io/en/stable/040_backup.html)。
+
+## 管理员登录和审计升级
+
+- 升级前先保留可验证的加密备份。迁移 024 后，生产模式要求所有管理员重新登录。建议首次绑定期间仅开放受控管理网络，先为两名有权限的管理员分别绑定身份验证器。保持服务器时钟同步。绑定后离线保存 8 个一次性恢复码，页面只显示一次。开发环境可设置 `ADMIN_MFA_REQUIRED=true` 验证同一流程。
+- 生产使用 HTTPS，同域转发页面和 `/api`，将 `Host` 传给服务端，必要时明确指定 `ADMIN_WEB_ORIGIN=https://授权域名`。限制反代后的服务端口只能由反代访问。仅信任真实上游对应的 `TRUST_PROXY`，可配置 `ADMIN_NETWORKS` 为逗号分隔的管理网段，限制登录、动态验证及后台接口。不要对公网信任任意转发头。
+- 浏览器发送 `X-Session-Mode: cookie`，由服务端设置 HttpOnly、SameSite=Strict、生产 Secure 的 `/api` Cookie。前后端请同时更新。脚本可使用 Bearer 流程。密码和图形验证码通过后如收到 `mfa_required`，以相同 IP 和 User-Agent 将 `challenge`、字符串 `code` 发到 `POST /api/public/mfa`，挑战有效 5 分钟，最多 5 次。首次绑定依据返回的 `uri` 或 `secret` 配置验证器。普通登录使用 [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) 六位动态码。恢复码会撤销现有会话并进入重新绑定，成功后替换全部旧码。验证器和恢复码都遗失时，保留审计记录，由有权限的操作员在线下核验身份后走受控恢复流程，勿直接开放绕过验证的入口。参阅 [OWASP 多因素认证建议](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html)。
+- 执行写操作和查看完整卡号时，收到 HTTP 428 与 `STEP_UP`，将本人的密码提交到 `POST /api/admin/step-up` 后重试原请求。复核仅对当前会话有效，3 分钟后过期。完整卡号还需要 `card:export` 及显式 `reveal=1`。敏感操作前写入独立签名审计表，普通日志清理不影响该表。审计服务不可用时拒绝执行，结果写入异常会记录告警。设置 SMTP 及 `SECURITY_ALERT_EMAIL` 接收新登录地址、验证异常和审计故障通知。
+- 首次启用前可单独生成 `AUDIT_KEY`（至少 32 字符），留空时从 `CARD_PEPPER` 分域计算。必须单独托管并备份这些密钥。已有数据时不可直接更改。使用 `node server/scripts/verify-audit.js` 校验链，定期将输出的 `checkpoint` 保存在库外只追加介质，下次设置 `AUDIT_ANCHOR` 为上一次保存的值再校验。缺少独立锚点时无法识别整库回退。生产应将结构化安全日志外送到独立日志平台，并为校验非零退出配置告警。

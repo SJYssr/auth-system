@@ -119,13 +119,16 @@ test('generateCardCode 为前缀+14位随机段且无模偏差字符集', () => 
 });
 
 // ===== 日志脱敏 =====
-test('sanitizeRequestData 掩盖敏感字段、透传非JSON字符串', () => {
+test('sanitizeRequestData 递归掩盖敏感字段、忽略非 JSON 文本', () => {
   const out = JSON.parse(sanitizeRequestData({ password: 'secret', token: 't', new_password: 'p', note: 'keep' }));
   assert.strictEqual(out.password, '***');
   assert.strictEqual(out.token, '***');
   assert.strictEqual(out.new_password, '***');
   assert.strictEqual(out.note, 'keep');
-  assert.strictEqual(sanitizeRequestData('not json'), 'not json');
+  assert.strictEqual(sanitizeRequestData('not json'), '[omitted]');
+  const nested = { data: [{ card: 'secret', otp: 'secret', buyer_key: 'secret', Authorization: 'secret' }] };
+  assert.doesNotMatch(sanitizeRequestData(nested), /secret/);
+  assert.strictEqual(nested.data[0].card, 'secret');
   assert.strictEqual(sanitizeRequestData(null), null);
 });
 

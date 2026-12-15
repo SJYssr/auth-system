@@ -1,11 +1,11 @@
 // 后台管理全面 e2e 测试 v2
 // 覆盖：仪表盘/应用CRUD/公告/卡密/版本/网站设置/API/错误码/日志/登出
-// 登录方式：admin-seed.js 预置的确定性 token 注入 localStorage（验证码无法在 e2e 中自动化，
+// 登录方式：admin-seed.js 预置的确定性 token 注入 HttpOnly Cookie（验证码无法在 e2e 中自动化，
 // 登录表单本身的冒烟在 test-public.js 覆盖）。需先执行 admin-seed.js create
 const { chromium } = require('playwright');
 
 const BASE = process.env.E2E_BASE || 'http://localhost:3100';
-const TOKEN_SUPER = 'e2e-ui-token-super-admin'; // 与 admin-seed.js 保持一致
+const TOKEN_SUPER = '9cadd322d68adeada99bfa4abcc7ddff94dbf3a643bc01513b0e6246952c8642'; // 与 admin-seed.js 保持一致
 const results = [];
 function record(name, ok, detail = '') {
   results.push({ name, ok, detail });
@@ -25,7 +25,7 @@ const APP_NAME = 'E2E测试应用' + Date.now() % 10000;
   // 登录态注入：addInitScript 在每次文档加载前执行；hash 路由跳转不会重载文档，
   // 因此补一次 reload 确保应用以注入的 token 启动
   const loginAsSuper = async (path = '/admin/dashboard') => {
-    await page.addInitScript((t) => localStorage.setItem('token', t), TOKEN_SUPER);
+    await page.context().addCookies([{ name:'auth_admin', value:TOKEN_SUPER, domain:new URL(BASE).hostname, path:'/api', httpOnly:true, sameSite:'Strict' }]);
     await page.goto(`${BASE}/#${path}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(1200);
